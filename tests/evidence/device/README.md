@@ -421,9 +421,13 @@ boots):
    `hold-complete`, `refresh`, `enroll-nonce`, `enroll`, `prune-nonces`,
    `reconcile --applied auto|true|false`,
    `recover-nonce [--reestablish-anchor --recovery-owner-key <key>]`,
-   `recover [--recovery-epoch] [--reestablish-anchor --recovery-owner-key <key>]`, plus strictly
-   non-mutating `status`, `hold-show`, and `run` approval-store integrity,
-   independent enrollment witness, and baseline parity checks). Proposal release
+   `recover [--recovery-epoch] [--reestablish-anchor --recovery-owner-key <key>]`, plus
+   `status`, `hold-show`, and `run` approval-store integrity, independent
+   enrollment witness, and baseline parity checks; `status` and `hold-show` are
+   strictly non-mutating, while `run` is non-mutating on intact stores and may
+   fail closed and void the independent rollback anchor on approval-directory
+   loss or missing/rolled-back/corrupt store files on the authoritative volume).
+   Proposal release
    bindings live inside the anchored `outstanding_nonces` entry (with bounded
    expiry and safe invalidation), promised output destinations (`projection_out`,
    `policy_symlink` validated along their original ancestor walk without

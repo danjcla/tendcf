@@ -562,20 +562,12 @@ def _validate_ed25519_key(key: Any, *, label: str) -> str:
 
 
 def _durable_fsync_fd(fd: int) -> None:
-    """Flush file or directory state to durable storage (`os.fsync` + Darwin `F_FULLFSYNC`)."""
-    os.fsync(fd)
-    fullsync = getattr(fcntl, "F_FULLFSYNC", None)
-    if fullsync is not None:
-        try:
-            fcntl.fcntl(fd, fullsync)
-        except OSError as exc:
-            if exc.errno not in (
-                errno.ENOTSUP,
-                getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
-                errno.EINVAL,
-                errno.ENOTTY,
-            ):
-                raise
+    """Flush file or directory state to durable storage (`os.fsync` + Darwin `F_FULLFSYNC`).
+
+    Delegates to `approval_enforce._durable_fsync_fd` so an unsupported-`F_FULLFSYNC` fallback is counted once, in one
+    place, and surfaced (per call) as `fullfsync_downgraded` in the `status` / `run` reports (Issue #151 item 6).
+    """
+    _AE._durable_fsync_fd(fd)
 
 
 def _fsync_fd_strict(fd: int, *, label: str) -> None:
@@ -16821,6 +16813,66 @@ def _acquire_state_lock_readonly(state_dir: Path) -> Iterator[bool]:
         os.close(fd)
 
 
+def _probe_fullfsync_volumes(
+    abs_state: Path,
+    *,
+    rollback_anchor: Any | None = None,
+    rollback_anchor_path: Path | None = None,
+) -> None:
+    """Strictly read-only `F_FULLFSYNC` probe of the state-dir volume and the file-backed rollback anchor's volume.
+
+    Issue #151 item 6 (Round 2): `status` / `run` must report whether a full flush is available on the volumes they
+    guard even when they performed no durable write themselves. Opens `O_RDONLY|O_DIRECTORY|O_NOFOLLOW` fds only
+    (zero file or metadata mutations) and records any refusal in the active `fullfsync_tracking()` scope.
+    """
+    if not hasattr(fcntl, "F_FULLFSYNC"):
+        return
+    targets: list[Path] = [abs_state]
+    # Every anchor source `_resolve_rollback_anchor` considers: the explicit argument, an injected file anchor,
+    # device-config, and the externally pinned ones (`TENDCF_ROLLBACK_ANCHOR`, locator files incl. the default one).
+    anchor_paths: list[Path] = []
+    if rollback_anchor_path is not None:
+        anchor_paths.append(Path(rollback_anchor_path))
+    if rollback_anchor is not None:
+        cand = getattr(rollback_anchor, "path", None)
+        if isinstance(cand, (str, os.PathLike)):
+            anchor_paths.append(Path(os.fspath(cand)))
+    try:  # best-effort diagnostic: never turn a probe into a failure
+        cfg = _load_device_config(abs_state)
+    except (DeviceValidateError, OSError, ValueError):
+        cfg = None
+    if cfg is not None:
+        if cfg.rollback_anchor_path:
+            anchor_paths.append(Path(cfg.rollback_anchor_path))
+        try:
+            anchor_paths.extend(p for _src, p in _discover_pinned_anchor_paths(abs_state, cfg))
+        except (DeviceValidateError, OSError, ValueError):
+            pass
+    for anchor_path in anchor_paths:
+        # Same path semantics as `_validate_anchor_path_and_parent_nonmutating`: take the LEXICAL parent (`Path.parent`
+        # keeps `symlink/..` spellings intact) and `realpath` it so the kernel resolves symlinks before `..`. Never
+        # `os.path.abspath` (it would collapse `symlink/..` to a different directory than the resolver validated).
+        anc_parent = anchor_path.parent
+        if not anc_parent.is_absolute():
+            continue
+        try:
+            parent = Path(os.path.realpath(os.fspath(anc_parent)))
+        except (OSError, ValueError):
+            continue
+        if parent not in targets:
+            targets.append(parent)
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    for target in targets:
+        try:
+            fd = os.open(os.fspath(target), flags)
+        except OSError:
+            continue  # e.g. the anchor parent does not exist yet: nothing on that volume to probe
+        try:
+            _AE.probe_fullfsync_fd(fd)
+        finally:
+            os.close(fd)
+
+
 def get_device_status(
     state_dir: Path,
     *,
@@ -16829,7 +16881,39 @@ def get_device_status(
     allow_same_fs_anchor: bool = False,
     now: datetime.datetime | None = None,
 ) -> dict[str, Any]:
-    """Strictly non-mutating read-only status report including full cryptographic integrity check (H1 + H7 + M5 + L1)."""
+    """Strictly non-mutating read-only status report including full cryptographic integrity check (H1 + H7 + M5 + L1).
+
+    Every report (including the `busy` one) carries `fullfsync_downgraded`: True iff a durable flush or the read-only
+    `F_FULLFSYNC` volume probe observed a fallback to plain `fsync` *during this call only* (per-call scoped tracker).
+    """
+    with _AE.fullfsync_tracking() as tracker:
+        report = _get_device_status_impl(
+            state_dir,
+            rollback_anchor=rollback_anchor,
+            rollback_anchor_path=rollback_anchor_path,
+            allow_same_fs_anchor=allow_same_fs_anchor,
+            now=now,
+        )
+        try:
+            abs_state = _resolve_state_dir(state_dir, must_exist=True)
+        except DeviceValidateError:
+            abs_state = None
+        if abs_state is not None:
+            _probe_fullfsync_volumes(
+                abs_state, rollback_anchor=rollback_anchor, rollback_anchor_path=rollback_anchor_path
+            )
+        report["fullfsync_downgraded"] = tracker.downgraded
+        return report
+
+
+def _get_device_status_impl(
+    state_dir: Path,
+    *,
+    rollback_anchor: Any | None = None,
+    rollback_anchor_path: Path | None = None,
+    allow_same_fs_anchor: bool = False,
+    now: datetime.datetime | None = None,
+) -> dict[str, Any]:
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
     with _acquire_state_lock_readonly(abs_state) as locked:
         if not locked:
@@ -16838,6 +16922,7 @@ def get_device_status(
                 "state_dir": str(abs_state),
                 "integrity_verified": False,
                 "reason": "state lock held by active apply or run",
+                "fullfsync_downgraded": False,
             }
         current_time = now or datetime.datetime.now(datetime.timezone.utc)
         cfg = _load_device_config(abs_state)
@@ -16981,6 +17066,7 @@ def get_device_status(
             "current_meta": current[1].to_dict() if current is not None else None,
             "approval_store": approval_summary,
             "integrity_verified": integrity_ok,
+            "fullfsync_downgraded": False,  # overwritten by get_device_status() from its per-call tracker
         }
 
 
@@ -21512,6 +21598,48 @@ def run_converge(
     allow_same_fs_anchor: bool = False,
     timeout_seconds: float = 300.0,
 ) -> tuple[int, dict[str, Any]]:
+    """Per-call `fullfsync_downgraded` scope around `_run_converge_impl` (Issue #151 item 6, Round 2).
+
+    Durable flushes made by the run, plus a strictly read-only `F_FULLFSYNC` probe of the state-dir and file-anchor
+    volumes, are tallied in a tracker local to this call; the report never reflects any earlier or concurrent call.
+    """
+    with _AE.fullfsync_tracking() as tracker:
+        rc, report = _run_converge_impl(
+            state_dir,
+            projection_out=projection_out,
+            command=command,
+            policy_symlink=policy_symlink,
+            verified_policy_env_contract=verified_policy_env_contract,
+            rollback_anchor=rollback_anchor,
+            rollback_anchor_path=rollback_anchor_path,
+            allow_same_fs_anchor=allow_same_fs_anchor,
+            timeout_seconds=timeout_seconds,
+        )
+        try:
+            abs_state = _resolve_state_dir(state_dir, must_exist=True)
+        except DeviceValidateError:
+            abs_state = None
+        if abs_state is not None:
+            _probe_fullfsync_volumes(
+                abs_state, rollback_anchor=rollback_anchor, rollback_anchor_path=rollback_anchor_path
+            )
+        if isinstance(report, dict):
+            report["fullfsync_downgraded"] = tracker.downgraded
+        return rc, report
+
+
+def _run_converge_impl(
+    state_dir: Path,
+    *,
+    projection_out: Path,
+    command: Sequence[str],
+    policy_symlink: Path | None = None,
+    verified_policy_env_contract: bool = False,
+    rollback_anchor: Any | None = None,
+    rollback_anchor_path: Path | None = None,
+    allow_same_fs_anchor: bool = False,
+    timeout_seconds: float = 300.0,
+) -> tuple[int, dict[str, Any]]:
     """Non-blocking `flock` convergence wrapper (`tendcf-validate-proposal-2026-11-03.md` §1).
 
     Verified-input, pin-helper reaping, and surviving-worker ownership contract (R37 H1-H2/M1-M4 + R36 H1-H3/M1-M3):
@@ -23098,6 +23226,7 @@ def run_converge(
               "projection_sha256": meta.projection_sha256,
               "signals_forwarded": received_signal,
               "staging_retained_for_surviving_pgroup": staging_retained,
+              "fullfsync_downgraded": False,  # overwritten by run_converge() from its per-call tracker
           }
           if handed_off_pin_pid is not None:
               report["pin_helper_pid"] = handed_off_pin_pid

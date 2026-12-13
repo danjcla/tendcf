@@ -43,6 +43,7 @@ Covers:
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import datetime
 import hashlib
@@ -50,6 +51,7 @@ import importlib.util
 import json
 import os
 import shutil
+import stat
 import sys
 import tempfile
 import threading
@@ -79,6 +81,12 @@ def _load_module(name: str, path: Path) -> Any:
 
 AE = _load_module("tendcf_approval_enforce_under_test", ENFORCE_PATH)
 SIGNER = _load_module("tendcf_ed25519_test_signer", SIGNER_PATH)
+
+
+def stat_mode(path: Path) -> int:
+    import stat as _stat
+
+    return _stat.S_IMODE(os.stat(path).st_mode)
 
 
 # Deterministic 32-byte test seeds (purely synthetic test fixtures).
@@ -3773,6 +3781,956 @@ class TestSectionGR3ReconciliationAndEvidence(_EnforcerTestBase):
         enf_fwd.reconcile_pending_actuation(
             snap_fwd["pending_actuation"]["actuation_id"], applied_on_device=False
         )
+
+
+# ===========================================================================
+# Section H: Issue #151 follow-ups (private anchor parents, revocation headroom, per-nonce expires_at)
+# ===========================================================================
+
+
+def _sha(tag: str) -> str:
+    return AE.canonical_sha256({"issue151": tag})
+
+
+class TestSectionHIssue151Followups(_EnforcerTestBase):
+    # ---- Item 2: FileRollbackAnchor.write() private-parent handling -----------------------------------------
+
+    def _anchor_state(self, gen: int = 1) -> Any:
+        return AE.AnchorState(store_generation=gen, store_sha256="a" * 64)
+
+    def test_file_anchor_require_private_creates_missing_parents_0700_under_umask_022(self) -> None:
+        root = self.tmp / "anchor-root"
+        root.mkdir(mode=0o700)
+        anchor_path = root / "a" / "b" / "hw.anchor"
+        anchor = AE.FileRollbackAnchor(anchor_path, require_private=True)
+        old_umask = os.umask(0o022)
+        try:
+            anchor.write(self._anchor_state(3))
+        finally:
+            os.umask(old_umask)
+        for d in (root / "a", root / "a" / "b"):
+            self.assertEqual(stat_mode(d), 0o700, f"{d} must be created 0700 despite umask 022")
+        self.assertEqual(stat_mode(anchor_path), 0o600)
+        self.assertEqual(anchor.read(), self._anchor_state(3))
+        # A second write into the now-existing private parent keeps working (atomic replace, monotonic file mode).
+        anchor.write(self._anchor_state(4))
+        self.assertEqual(anchor.read(), self._anchor_state(4))
+        self.assertEqual(stat_mode(root / "a" / "b"), 0o700)
+
+    def test_file_anchor_without_require_private_keeps_legacy_mkdir_behaviour(self) -> None:
+        root = self.tmp / "legacy-anchor-root"
+        root.mkdir(mode=0o755)
+        os.chmod(root, 0o755)
+        anchor = AE.FileRollbackAnchor(root / "x" / "hw.anchor")
+        old_umask = os.umask(0o022)
+        try:
+            anchor.write(self._anchor_state(1))
+        finally:
+            os.umask(old_umask)
+        self.assertEqual(anchor.read(), self._anchor_state(1))
+        # An already group/world-readable existing parent is NOT refused when require_private is False.
+        os.chmod(root / "x", 0o755)
+        anchor.write(self._anchor_state(2))
+        self.assertEqual(anchor.read(), self._anchor_state(2))
+
+    def test_file_anchor_require_private_refuses_insecure_symlink_and_foreign_parents(self) -> None:
+        # 1. Existing parent with group/world bits is refused (never chmod-ed) and nothing is written.
+        loose = self.tmp / "loose-parent"
+        loose.mkdir(mode=0o755)
+        os.chmod(loose, 0o755)
+        with self.assertRaises(AE.StoreRollbackError) as cm_loose:
+            AE.FileRollbackAnchor(loose / "hw.anchor", require_private=True).write(self._anchor_state(1))
+        self.assertEqual(cm_loose.exception.code, "anchor_parent_unsafe")
+        self.assertEqual(stat_mode(loose), 0o755, "an existing parent must never be chmod-ed by write()")
+        self.assertEqual(os.listdir(loose), [])
+
+        # 2. Symlinked parent (even to a private directory) is refused.
+        real_private = self.tmp / "real-private"
+        real_private.mkdir(mode=0o700)
+        os.chmod(real_private, 0o700)
+        link_parent = self.tmp / "link-parent"
+        os.symlink(real_private, link_parent)
+        with self.assertRaises(AE.StoreRollbackError) as cm_link:
+            AE.FileRollbackAnchor(link_parent / "hw.anchor", require_private=True).write(self._anchor_state(1))
+        self.assertEqual(cm_link.exception.code, "anchor_parent_unsafe")
+        self.assertEqual(os.listdir(real_private), [])
+
+        # 3. Dangling symlink where the parent should be created is refused, never followed/created through.
+        dangling = self.tmp / "dangling-parent"
+        os.symlink(self.tmp / "does-not-exist", dangling)
+        with self.assertRaises(AE.StoreRollbackError) as cm_dangling:
+            AE.FileRollbackAnchor(dangling / "hw.anchor", require_private=True).write(self._anchor_state(1))
+        self.assertEqual(cm_dangling.exception.code, "anchor_parent_unsafe")
+        self.assertFalse((self.tmp / "does-not-exist").exists())
+
+        # 4. Existing private parent owned by someone else is refused. Only `mine`'s own inode reports a foreign uid, so
+        #    every ancestor (including `self.tmp`) stays trusted and the refusal is provably the FINAL-directory check.
+        mine = self.tmp / "mine"
+        mine.mkdir(mode=0o700)
+        os.chmod(mine, 0o700)
+        mine_ino = os.stat(mine).st_ino
+        real_fstat = os.fstat
+
+        def _foreign_mine_fstat(fd: int) -> Any:
+            st = real_fstat(fd)
+            if st.st_ino == mine_ino and stat.S_ISDIR(st.st_mode):
+                fields = list(st)
+                fields[4] = os.geteuid() + 1  # st_uid
+                return os.stat_result(fields)
+            return st
+
+        with mock.patch.object(AE.os, "fstat", side_effect=_foreign_mine_fstat):
+            with self.assertRaises(AE.StoreRollbackError) as cm_owner:
+                AE.FileRollbackAnchor(mine / "hw.anchor", require_private=True).write(self._anchor_state(1))
+        self.assertEqual(cm_owner.exception.code, "anchor_parent_unsafe")
+        self.assertIn("owned by uid", str(cm_owner.exception))
+        self.assertEqual(os.listdir(mine), [])
+
+        # 5. Private existing parent is accepted.
+        AE.FileRollbackAnchor(mine / "hw.anchor", require_private=True).write(self._anchor_state(1))
+        self.assertEqual(os.listdir(mine), ["hw.anchor"])
+
+    def test_file_anchor_require_private_refuses_intermediate_symlinks_with_existing_and_missing_descendants(self) -> None:
+        """Round 2 (Astra H1 / Neon M1): no INTERMEDIATE symlink is ever followed, whatever lies below it."""
+        real_private = self.tmp / "inter-real"
+        real_private.mkdir(mode=0o700)
+        os.chmod(real_private, 0o700)
+        (real_private / "existing").mkdir(mode=0o700)
+        os.chmod(real_private / "existing", 0o700)
+        link = self.tmp / "inter-link"
+        os.symlink(real_private, link)
+
+        # (a) existing private descendant reached THROUGH the symlink
+        with self.assertRaises(AE.StoreRollbackError) as cm_existing:
+            AE.FileRollbackAnchor(link / "existing" / "hw.anchor", require_private=True).write(self._anchor_state(1))
+        self.assertEqual(cm_existing.exception.code, "anchor_parent_unsafe")
+        self.assertEqual(os.listdir(real_private / "existing"), [])
+
+        # (b) missing descendants below the symlink: nothing may be created through it
+        with self.assertRaises(AE.StoreRollbackError) as cm_missing:
+            AE.FileRollbackAnchor(link / "new" / "child" / "hw.anchor", require_private=True).write(self._anchor_state(1))
+        self.assertEqual(cm_missing.exception.code, "anchor_parent_unsafe")
+        self.assertEqual(sorted(os.listdir(real_private)), ["existing"])
+
+        # (c) dangling intermediate symlink with missing descendants
+        os.symlink(self.tmp / "nowhere", self.tmp / "inter-dangling")
+        with self.assertRaises(AE.StoreRollbackError) as cm_dangling:
+            AE.FileRollbackAnchor(
+                self.tmp / "inter-dangling" / "x" / "hw.anchor", require_private=True
+            ).write(self._anchor_state(1))
+        self.assertEqual(cm_dangling.exception.code, "anchor_parent_unsafe")
+        self.assertFalse((self.tmp / "nowhere").exists())
+
+        # (d) a regular file where a directory component should be
+        (self.tmp / "inter-file").write_text("x")
+        with self.assertRaises(AE.StoreRollbackError) as cm_file:
+            AE.FileRollbackAnchor(self.tmp / "inter-file" / "d" / "hw.anchor", require_private=True).write(
+                self._anchor_state(1)
+            )
+        self.assertEqual(cm_file.exception.code, "anchor_parent_unsafe")
+
+    def test_dotdot_after_a_symlink_is_refused_on_both_write_and_read(self) -> None:
+        """Round 3 (Astra H): `A/link/../private` must never be lexically collapsed to `A/private`."""
+        base = self.tmp / "dd-A"
+        base.mkdir(mode=0o700)
+        os.chmod(base, 0o700)
+        (base / "private").mkdir(mode=0o700)
+        os.chmod(base / "private", 0o700)
+        elsewhere = self.tmp / "dd-elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        os.chmod(elsewhere, 0o700)
+        (elsewhere / "private").mkdir(mode=0o700)
+        os.chmod(elsewhere / "private", 0o700)
+        os.symlink(elsewhere, base / "link")
+        tricky = base / "link" / ".." / "private" / "hw.anchor"
+        anchor = AE.FileRollbackAnchor(tricky, require_private=True)
+        with self.assertRaises(AE.StoreRollbackError) as cm_w:
+            anchor.write(self._anchor_state(1))
+        self.assertEqual(cm_w.exception.code, "anchor_parent_unsafe")
+        self.assertEqual(os.listdir(base / "private"), [])
+        self.assertEqual(os.listdir(elsewhere / "private"), [])
+        # A legitimately-written anchor in the lexically-collapsed directory must NOT be readable through the tricky path
+        # (the kernel would resolve `A/link/../private` to `dd-elsewhere/..`'s sibling, i.e. a different directory).
+        AE.FileRollbackAnchor(base / "private" / "hw.anchor", require_private=True).write(self._anchor_state(7))
+        with self.assertRaises(AE.StoreRollbackError) as cm_r:
+            anchor.read()
+        self.assertEqual(cm_r.exception.code, "anchor_corrupt")
+        # Plain `..` anywhere is refused too (no normalisation), on write and read alike.
+        plain = AE.FileRollbackAnchor(base / "x" / ".." / "private" / "hw.anchor", require_private=True)
+        with self.assertRaises(AE.StoreRollbackError):
+            plain.write(self._anchor_state(2))
+        with self.assertRaises(AE.StoreRollbackError):
+            plain.read()
+        # The honest path still round-trips, and a missing anchor / missing ancestor reads as None.
+        honest = AE.FileRollbackAnchor(base / "private" / "hw.anchor", require_private=True)
+        self.assertEqual(honest.read(), self._anchor_state(7))
+        self.assertIsNone(AE.FileRollbackAnchor(base / "nope" / "deeper" / "hw.anchor", require_private=True).read())
+        self.assertFalse((base / "nope").exists())
+
+    def test_failed_first_parent_flush_is_retried_to_full_ancestor_durability(self) -> None:
+        """Round 3 (Astra M): the mkdir-success path alone must not be the only place parents are flushed."""
+        root = self.tmp / "retry-root"
+        root.mkdir(mode=0o700)
+        os.chmod(root, 0o700)
+        anchor_path = root / "a" / "b" / "hw.anchor"
+        anchor = AE.FileRollbackAnchor(anchor_path, require_private=True)
+        real_fsync_fd = AE._durable_fsync_fd
+        state = {"failed": False}
+        flushed: list[int] = []
+
+        def _fail_first_parent_flush(fd: int) -> None:
+            ino = os.fstat(fd).st_ino
+            if not state["failed"] and ino == os.stat(root).st_ino:
+                state["failed"] = True
+                raise OSError(5, "injected parent flush failure")
+            flushed.append(ino)
+            real_fsync_fd(fd)
+
+        with mock.patch.object(AE, "_durable_fsync_fd", side_effect=_fail_first_parent_flush):
+            with self.assertRaises(AE.StoreRollbackError) as cm:
+                anchor.write(self._anchor_state(1))
+        self.assertEqual(cm.exception.code, "anchor_parent_unsafe")
+        self.assertTrue((root / "a").is_dir(), "the new entry is visible even though its flush failed")
+        self.assertFalse(anchor_path.exists())
+        flushed.clear()
+        with mock.patch.object(AE, "_durable_fsync_fd", side_effect=_fail_first_parent_flush):
+            anchor.write(self._anchor_state(1))  # retry: `a` now pre-exists, but its parent must still be flushed
+        self.assertIn(os.stat(root).st_ino, flushed, "retry must flush the containing ancestor before acknowledging")
+        self.assertIn(os.stat(root / "a").st_ino, flushed)
+        self.assertEqual(anchor.read(), self._anchor_state(1))
+
+    def test_private_dir_walk_follows_only_the_exact_os_alias_and_never_leaks_fds(self) -> None:
+        # On macOS the temp root lives under `/var -> private/var`; that alias is NOT in this test's custom alias table,
+        # so build everything under the fully resolved temp root.
+        real_tmp = Path(os.path.realpath(self.tmp))
+        real = real_tmp / "alias-real"
+        real.mkdir(mode=0o700)
+        os.chmod(real, 0o700)
+        alias = real_tmp / "alias-link"
+        os.symlink("alias-real", alias)  # relative target, exactly like Darwin's `/var -> private/var`
+        target = alias / "inner"
+        # Not in the alias table: refused.
+        with self.assertRaises(OSError):
+            AE._open_or_create_private_dir_fd(target, os_aliases={})
+        self.assertEqual(os.listdir(real), [])
+        # In the table with the exact target: followed (this is the only symlink ever accepted).
+        fd = AE._open_or_create_private_dir_fd(target, os_aliases={os.fspath(alias): "alias-real"})
+        try:
+            self.assertEqual(os.fstat(fd).st_ino, os.stat(real / "inner").st_ino)
+        finally:
+            os.close(fd)
+        # A different target than the table's is refused even at the exact aliased path.
+        with self.assertRaises(OSError):
+            AE._open_or_create_private_dir_fd(target, os_aliases={os.fspath(alias): "somewhere-else"})
+        # A symlink below the alias is still refused.
+        os.symlink(real, real / "sneaky")
+        with self.assertRaises(OSError):
+            AE._open_or_create_private_dir_fd(
+                alias / "sneaky" / "deeper", os_aliases={os.fspath(alias): "alias-real"}
+            )
+        self.assertEqual(sorted(os.listdir(real)), ["inner", "sneaky"])
+
+        # No descriptor leaks across success or refusal (Linux: count /proc/self/fd).
+        if os.path.isdir("/proc/self/fd"):
+            os.symlink(real, real_tmp / "inter-nope-link")
+            before = len(os.listdir("/proc/self/fd"))
+            for _ in range(5):
+                os.close(AE._open_or_create_private_dir_fd(real_tmp / "leak" / "a" / "b"))
+                with self.assertRaises(OSError):
+                    AE._open_or_create_private_dir_fd(real_tmp / "inter-nope-link" / "a", os_aliases={})
+            self.assertEqual(len(os.listdir("/proc/self/fd")), before)
+
+    def test_private_dir_walk_refuses_untrusted_ancestors_but_accepts_sticky_world_writable(self) -> None:
+        shared = self.tmp / "shared-ancestor"
+        shared.mkdir(mode=0o700)
+        os.chmod(shared, 0o777)  # group/world-writable and NOT sticky: another user could swap our children
+        with self.assertRaises(OSError):
+            AE._open_or_create_private_dir_fd(shared / "p" / "q")
+        self.assertEqual(os.listdir(shared), [])
+        os.chmod(shared, 0o1777)  # sticky (like /tmp, /dev/shm): accepted
+        fd = AE._open_or_create_private_dir_fd(shared / "p" / "q")
+        os.close(fd)
+        self.assertEqual(stat_mode(shared / "p"), 0o700)
+        os.chmod(shared, 0o700)
+
+    def test_created_directory_is_ownership_checked_before_fchmod_and_parent_entries_are_fsynced(self) -> None:
+        root = self.tmp / "own-root"
+        root.mkdir(mode=0o700)
+        os.chmod(root, 0o700)
+        euid = os.geteuid()
+        fsynced: list[int] = []
+        real_fsync_fd = AE._durable_fsync_fd
+
+        def _spy_fsync(fd: int) -> None:
+            fsynced.append(os.fstat(fd).st_ino)
+            real_fsync_fd(fd)
+
+        # Every effective-user-owned component's CONTAINING directory is flushed (the chain ends root, then root/a).
+        with mock.patch.object(AE, "_durable_fsync_fd", side_effect=_spy_fsync):
+            os.close(AE._open_or_create_private_dir_fd(root / "a" / "b"))
+        self.assertEqual(fsynced[-2:], [os.stat(root).st_ino, os.stat(root / "a").st_ino])
+        # Re-walking EXISTING directories flushes the same chain again (retry/overlapping-creator durability) ...
+        first_chain = list(fsynced)
+        fsynced.clear()
+        with mock.patch.object(AE, "_durable_fsync_fd", side_effect=_spy_fsync):
+            os.close(AE._open_or_create_private_dir_fd(root / "a" / "b"))
+        self.assertEqual(fsynced, first_chain)
+        # ... while the existing-only (read) walk never fsyncs or creates anything.
+        fsynced.clear()
+        with mock.patch.object(AE, "_durable_fsync_fd", side_effect=_spy_fsync):
+            os.close(AE._open_or_create_private_dir_fd(root / "a" / "b", create=False))
+            with self.assertRaises(FileNotFoundError):
+                AE._open_or_create_private_dir_fd(root / "a" / "missing" / "c", create=False)
+        self.assertEqual(fsynced, [])
+        self.assertFalse((root / "a" / "missing").exists())
+
+        # A freshly created directory that is NOT owned by the effective user is refused BEFORE any fchmod.
+        real_fstat = os.fstat
+        created_ino: list[int] = []
+        real_mkdir = os.mkdir
+
+        def _spy_mkdir(path: Any, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+            real_mkdir(path, mode, dir_fd=dir_fd)
+            created_ino.append(os.stat(path, dir_fd=dir_fd).st_ino)
+
+        def _foreign_fstat(fd: int) -> Any:
+            st = real_fstat(fd)
+            if created_ino and st.st_ino == created_ino[0]:
+                fields = list(st)
+                fields[4] = euid + 1  # st_uid
+                return os.stat_result(fields)
+            return st
+
+        fchmods: list[int] = []
+        with (
+            mock.patch.object(AE.os, "mkdir", side_effect=_spy_mkdir),
+            mock.patch.object(AE.os, "fstat", side_effect=_foreign_fstat),
+            mock.patch.object(AE.os, "fchmod", side_effect=lambda fd, mode: fchmods.append(fd)),
+        ):
+            with self.assertRaises(OSError):
+                AE._open_or_create_private_dir_fd(root / "foreign" / "x")
+        self.assertEqual(fchmods, [], "fchmod must never run on a directory we do not own")
+
+    # ---- Item 6: silent F_FULLFSYNC -> os.fsync downgrade is observable (per call, never process-global) --------
+
+    def test_fullfsync_downgrade_is_counted_per_scope_and_unexpected_errors_still_raise(self) -> None:
+        import errno as _errno
+
+        real_fcntl = AE.fcntl.fcntl
+        fullsync_op = 51  # Darwin F_FULLFSYNC; any sentinel works because fcntl.fcntl is patched below
+
+        def _fake_fcntl(fd: int, op: int, *args: Any) -> Any:
+            if op == fullsync_op:
+                if _fake_fcntl.errno_to_raise:
+                    raise OSError(_fake_fcntl.errno_to_raise, "simulated F_FULLFSYNC failure")
+                return 0
+            return real_fcntl(fd, op, *args)
+
+        _fake_fcntl.errno_to_raise = 0
+        fd = os.open(self.tmp, os.O_RDONLY)
+        try:
+            # Outside any tracking scope nothing is recorded and nothing leaks into later scopes.
+            self.assertFalse(AE.fullfsync_downgraded())
+            with (
+                mock.patch.object(AE.fcntl, "F_FULLFSYNC", fullsync_op, create=True),
+                mock.patch.object(AE.fcntl, "fcntl", side_effect=_fake_fcntl),
+            ):
+                _fake_fcntl.errno_to_raise = _errno.ENOTSUP
+                AE._durable_fsync_fd(fd)  # untracked: tolerated, not recorded anywhere
+                self.assertEqual(AE.fullfsync_downgrade_count(), 0)
+
+                _fake_fcntl.errno_to_raise = 0
+                with AE.fullfsync_tracking() as clean:
+                    AE._durable_fsync_fd(fd)  # healthy F_FULLFSYNC: not a downgrade
+                    self.assertFalse(AE.fullfsync_downgraded())
+                    self.assertFalse(clean.downgraded)
+                tolerated = (_errno.ENOTSUP, getattr(_errno, "EOPNOTSUPP", _errno.ENOTSUP), _errno.EINVAL, _errno.ENOTTY)
+                with AE.fullfsync_tracking() as bad:
+                    for i, code in enumerate(tolerated, start=1):
+                        _fake_fcntl.errno_to_raise = code
+                        AE._durable_fsync_fd(fd)
+                        self.assertEqual(AE.fullfsync_downgrade_count(), i)
+                    self.assertTrue(AE.fullfsync_downgraded())
+                    # A real I/O failure is NOT a downgrade: it propagates and is not counted.
+                    _fake_fcntl.errno_to_raise = _errno.EIO
+                    with self.assertRaises(OSError) as cm:
+                        AE._durable_fsync_fd(fd)
+                    self.assertEqual(cm.exception.errno, _errno.EIO)
+                    self.assertEqual(bad.count, len(tolerated))
+                # A later clean scope in the SAME process/thread starts from zero (no cross-call contamination).
+                _fake_fcntl.errno_to_raise = 0
+                with AE.fullfsync_tracking() as later:
+                    AE._durable_fsync_fd(fd)
+                    self.assertFalse(later.downgraded)
+                    self.assertFalse(AE.fullfsync_downgraded())
+                self.assertFalse(AE.fullfsync_downgraded())
+        finally:
+            os.close(fd)
+
+    def test_fullfsync_tracking_is_thread_isolated_and_nested_scopes_credit_the_parent(self) -> None:
+        import errno as _errno
+        import threading
+
+        fullsync_op = 51
+        fd = os.open(self.tmp, os.O_RDONLY)
+        seen: dict[str, bool] = {}
+        barrier = threading.Barrier(2)
+
+        def _worker(name: str, fail: bool) -> None:
+            with AE.fullfsync_tracking() as tr:
+                barrier.wait(timeout=10)
+                if fail:
+                    AE._durable_fsync_fd(fd)
+                barrier.wait(timeout=10)
+                seen[name] = tr.downgraded
+
+        try:
+
+            def _fake_fcntl(_fd: int, op: int, *args: Any) -> Any:
+                if op == fullsync_op:
+                    if threading.current_thread().name == "failer":
+                        raise OSError(_errno.ENOTSUP, "no F_FULLFSYNC")
+                    return 0
+                return 0
+
+            with (
+                mock.patch.object(AE.fcntl, "F_FULLFSYNC", fullsync_op, create=True),
+                mock.patch.object(AE.fcntl, "fcntl", side_effect=_fake_fcntl),
+            ):
+                t1 = threading.Thread(target=_worker, args=("failer", True), name="failer")
+                t2 = threading.Thread(target=_worker, args=("clean", False), name="clean")
+                t1.start()
+                t2.start()
+                t1.join(timeout=20)
+                t2.join(timeout=20)
+                self.assertEqual(seen, {"failer": True, "clean": False})
+                with AE.fullfsync_tracking() as outer:
+                    with AE.fullfsync_tracking() as inner:
+                        threading.current_thread().name = "failer"
+                        try:
+                            AE._durable_fsync_fd(fd)
+                        finally:
+                            threading.current_thread().name = "MainThread"
+                    self.assertTrue(inner.downgraded)
+                    self.assertTrue(outer.downgraded, "an enclosing scope must also observe the downgrade")
+        finally:
+            os.close(fd)
+
+    def test_probe_fullfsync_fd_is_read_only_and_records_refusals_without_raising(self) -> None:
+        import errno as _errno
+
+        fullsync_op = 51
+        fd = os.open(self.tmp, os.O_RDONLY)
+        try:
+            with mock.patch.object(AE.fcntl, "F_FULLFSYNC", fullsync_op, create=True):
+                with mock.patch.object(AE.fcntl, "fcntl", return_value=0):
+                    with AE.fullfsync_tracking() as ok:
+                        self.assertTrue(AE.probe_fullfsync_fd(fd))
+                        self.assertFalse(ok.downgraded)
+                for code in (_errno.ENOTSUP, _errno.EINVAL, _errno.ENOTTY, _errno.EIO):
+                    with mock.patch.object(AE.fcntl, "fcntl", side_effect=OSError(code, "refused")):
+                        with AE.fullfsync_tracking() as bad:
+                            self.assertFalse(AE.probe_fullfsync_fd(fd))
+                            self.assertTrue(bad.downgraded, code)
+            with mock.patch.object(AE.fcntl, "F_FULLFSYNC", None, create=True):
+                # No F_FULLFSYNC on this platform (Linux): nothing can be downgraded.
+                with mock.patch.object(AE.fcntl, "fcntl", side_effect=AssertionError("must not be called")):
+                    self.assertTrue(AE.probe_fullfsync_fd(fd))
+        finally:
+            os.close(fd)
+
+    # ---- Item 3: revocation headroom near MAX_STORE_FILE_BYTES -----------------------------------------------
+
+    def test_default_revocation_headroom_is_a_reserved_slice_of_the_cap(self) -> None:
+        self.assertEqual(self.store.max_store_bytes, AE.MAX_STORE_FILE_BYTES)
+        self.assertEqual(self.store.revocation_headroom_bytes, AE.MAX_STORE_FILE_BYTES // AE.REVOCATION_HEADROOM_DIVISOR)
+        self.assertGreater(self.store.revocation_headroom_bytes, 0)
+        for bad in (-1, True, 1.5, "8", (AE.MAX_STORE_FILE_BYTES // 2) + 1):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                AE.ReplayStore(self.store_dir, KEY_HOST, anchor=self.anchor, revocation_headroom_bytes=bad)
+
+    def test_ordinary_writes_hit_the_cap_but_terminal_revocations_use_the_reserved_headroom(self) -> None:
+        self.enroll_active(grant_id="keep-a", now_utc=T0)
+        size_now = len(AE.jcs_dumps(self.store.snapshot()))
+        cap = size_now + 300
+        headroom = 400  # ordinary writes stop at cap - 400 = size_now - 100: the store is already "full" for them
+        small = AE.ReplayStore(
+            self.store_dir, KEY_HOST, anchor=self.anchor, max_store_bytes=cap, revocation_headroom_bytes=headroom
+        )
+        enf = AE.ApprovalEnforcer(KEY_HOST, small)
+        before_snapshot = copy.deepcopy(small.snapshot())
+        before_gen = before_snapshot["store_generation"]
+
+        # Ordinary write (nonce issue): refused with the DoS cap error and NOTHING mutated.
+        with self.assertRaises(AE.StoreRollbackError) as cm_ord:
+            enf.issue_per_change_nonce(proposed_sha256=_sha("b"), ceremony_class="ordinary", now_utc=T1)
+        self.assertEqual(cm_ord.exception.code, "store_size_cap_exceeded")
+        self.assertEqual(small.snapshot(), before_snapshot)
+        self.assertEqual(self.anchor.read().store_generation, before_gen)
+
+        # Terminal revocation of an unseen grant (adds a tombstone) fits in the reserved headroom and commits.
+        rec1 = enf.process_enrollment(self.make_revocation_bytes(grant_id="rev-one", generation=1), now_utc=T1)
+        self.assertEqual(rec1.grant_state, "revoked")
+        snap1 = small.snapshot()
+        self.assertTrue(snap1["grants"]["rev-one"]["tombstoned"])
+        self.assertEqual(snap1["grants"]["keep-a"]["grant_state"], "active", "live grants must not be dropped")
+        self.assertEqual(snap1["store_generation"], before_gen + 1)
+        self.assertEqual(self.anchor.read().store_generation, before_gen + 1)
+        self.assertLessEqual(len(AE.jcs_dumps(snap1)), cap)
+
+        # The full cap is still a hard ceiling for revocations: eventually one is refused, state untouched.
+        refused = None
+        for i in range(2, 12):
+            snap_before = copy.deepcopy(small.snapshot())
+            try:
+                enf.process_enrollment(self.make_revocation_bytes(grant_id=f"rev-{i:02d}", generation=1), now_utc=T1)
+            except AE.StoreRollbackError as exc:
+                refused = exc
+                self.assertEqual(small.snapshot(), snap_before)
+                break
+        self.assertIsNotNone(refused, "revocations must still be bounded by the full store cap")
+        assert refused is not None
+        self.assertEqual(refused.code, "store_size_cap_exceeded")
+        self.assertLessEqual(len(AE.jcs_dumps(small.snapshot())), cap)
+        # Reload verifies and monotonic generation held.
+        reloaded = AE.ReplayStore(self.store_dir, KEY_HOST, anchor=self.anchor, max_store_bytes=cap, revocation_headroom_bytes=headroom)
+        self.assertGreaterEqual(reloaded.snapshot()["store_generation"], before_gen + 1)
+
+    def test_zero_headroom_restores_single_cap_for_all_writes(self) -> None:
+        self.enroll_active(grant_id="keep-b", now_utc=T0)
+        size_now = len(AE.jcs_dumps(self.store.snapshot()))
+        small = AE.ReplayStore(
+            self.store_dir, KEY_HOST, anchor=self.anchor, max_store_bytes=size_now + 40, revocation_headroom_bytes=0
+        )
+        enf = AE.ApprovalEnforcer(KEY_HOST, small)
+        with self.assertRaises(AE.StoreRollbackError) as cm:
+            enf.process_enrollment(self.make_revocation_bytes(grant_id="rev-zero", generation=1), now_utc=T1)
+        self.assertEqual(cm.exception.code, "store_size_cap_exceeded")
+
+    # ---- Item 4: per-nonce persisted expires_at -----------------------------------------------------------------
+
+    def _enrollment_record_for(self, nonce: str, *, grant_id: str = "ci-bot") -> bytes:
+        rec: dict[str, Any] = {
+            "schema_version": 9,
+            "record_kind": "standing-enrollment",
+            "host": KEY_HOST,
+            "signer": KEY_OWNER,
+            "sig_alg": "ed25519",
+            "grant_id": grant_id,
+            "generation": 1,
+            "grant_state": "active",
+            "nonce": nonce,
+            "mode": "standing-approval",
+            "covered_signers": [KEY_COVERED],
+            "class": "ordinary",
+            "developer_mode": False,
+            "not_after": T_EXP,
+        }
+        return sign_json(rec, SEED_OWNER)
+
+    def _issue_enroll_nonce(
+        self, enf: Any, ttl: int | None, *, now: datetime.datetime = T0, grant_id: str = "ci-bot"
+    ) -> str:
+        kwargs: dict[str, Any] = {}
+        if ttl is not None:
+            kwargs["nonce_ttl_seconds"] = ttl
+        return enf.issue_enrollment_nonce(
+            grant_id=grant_id,
+            mode="standing-approval",
+            covered_signers=[KEY_COVERED],
+            grant_class="ordinary",
+            developer_mode=False,
+            ceremony_level="ordinary",
+            not_after=T_EXP,
+            now_utc=now,
+            **kwargs,
+        )
+
+    def _fresh_enforcer(self) -> Any:
+        store = AE.ReplayStore(self.store_dir, KEY_HOST, anchor=self.anchor)
+        return AE.ApprovalEnforcer(KEY_HOST, store)
+
+    def test_nonce_entries_persist_explicit_expires_at(self) -> None:
+        n_short = self._issue_enroll_nonce(self.enforcer, 600)
+        n_pc = self.enforcer.issue_per_change_nonce(
+            proposed_sha256=_sha("c"), ceremony_class="ordinary", now_utc=T0, nonce_ttl_seconds=7200
+        )
+        n_default = self._issue_enroll_nonce(self.enforcer, None)
+        out = self.store.snapshot()["outstanding_nonces"]
+        self.assertEqual(out[n_short]["expires_at"], "2026-11-26T12:10:00Z")
+        self.assertEqual(out[n_pc]["expires_at"], "2026-11-26T14:00:00Z")
+        self.assertEqual(out[n_default]["expires_at"], "2026-11-27T12:00:00Z")
+        self.assertEqual(out[n_default]["issued_at"], "2026-11-26T12:00:00Z")
+
+    def test_non_default_ttl_deadline_is_enforced_exactly_across_reloads(self) -> None:
+        long_nonce = self._issue_enroll_nonce(self.enforcer, 48 * 3600)
+        # Past the 24h DEFAULT ttl but inside the explicit 48h deadline: a reloaded enforcer must still accept it.
+        enf2 = self._fresh_enforcer()
+        receipt = enf2.process_enrollment(
+            self._enrollment_record_for(long_nonce), now_utc=T0 + datetime.timedelta(hours=30)
+        )
+        self.assertEqual(receipt.status, "accepted")
+
+        short_nonce = self._issue_enroll_nonce(
+            self._fresh_enforcer(), 60, now=T0 + datetime.timedelta(hours=31), grant_id="ci-short"
+        )
+        enf3 = self._fresh_enforcer()
+        with self.assertRaises(AE.NonceError) as cm:
+            enf3.process_enrollment(
+                self._enrollment_record_for(short_nonce, grant_id="ci-short"),
+                now_utc=T0 + datetime.timedelta(hours=31, seconds=120),
+            )
+        self.assertEqual(cm.exception.code, "nonce_expired")
+        self.assertNotIn(short_nonce, self.store.snapshot()["outstanding_nonces"])
+
+    def test_long_ttl_nonce_survives_a_default_ttl_prune_on_later_issue(self) -> None:
+        long_nonce = self._issue_enroll_nonce(self.enforcer, 72 * 3600)
+        later = T0 + datetime.timedelta(hours=30)
+        enf2 = self._fresh_enforcer()
+        enf2.issue_per_change_nonce(proposed_sha256=_sha("d"), ceremony_class="ordinary", now_utc=later)
+        self.assertIn(long_nonce, self.store.snapshot()["outstanding_nonces"])
+        # Past its own deadline it is pruned by the next issue.
+        enf3 = self._fresh_enforcer()
+        enf3.issue_per_change_nonce(
+            proposed_sha256=_sha("e"), ceremony_class="ordinary", now_utc=T0 + datetime.timedelta(hours=73)
+        )
+        self.assertNotIn(long_nonce, self.store.snapshot()["outstanding_nonces"])
+
+    def test_legacy_nonce_without_expires_at_falls_back_to_issued_at_plus_default_ttl(self) -> None:
+        nonce = self._issue_enroll_nonce(self.enforcer, 48 * 3600)
+        with self.store.locked():
+            st = self.store.load_verified_unlocked()
+            del st["outstanding_nonces"][nonce]["expires_at"]  # simulate a pre-#151 stored entry
+            self.store.commit_unlocked(st)
+        enf2 = self._fresh_enforcer()
+        with self.assertRaises(AE.NonceError) as cm:
+            enf2.process_enrollment(
+                self._enrollment_record_for(nonce), now_utc=T0 + datetime.timedelta(hours=25)
+            )
+        self.assertEqual(cm.exception.code, "nonce_expired")
+        # ...and a legacy entry inside the default window is still accepted.
+        nonce2 = self._issue_enroll_nonce(self._fresh_enforcer(), 48 * 3600, now=T0 + datetime.timedelta(hours=26))
+        with self.store.locked():
+            st = self.store.load_verified_unlocked()
+            del st["outstanding_nonces"][nonce2]["expires_at"]
+            self.store.commit_unlocked(st)
+        receipt = self._fresh_enforcer().process_enrollment(
+            self._enrollment_record_for(nonce2), now_utc=T0 + datetime.timedelta(hours=40)
+        )
+        self.assertEqual(receipt.status, "accepted")
+
+    def test_malformed_persisted_expires_at_fails_closed(self) -> None:
+        for idx, bad in enumerate(("not-a-time", 12345, None, "")):
+            t_issue = T0 + datetime.timedelta(minutes=idx)
+            nonce = self._issue_enroll_nonce(self._fresh_enforcer(), 3600, now=t_issue)
+            with self.store.locked():
+                st = self.store.load_verified_unlocked()
+                st["outstanding_nonces"][nonce]["expires_at"] = bad
+                self.store.commit_unlocked(st)
+            with self.assertRaises(AE.NonceError, msg=repr(bad)) as cm:
+                self._fresh_enforcer().process_enrollment(
+                    self._enrollment_record_for(nonce), now_utc=t_issue + datetime.timedelta(seconds=5)
+                )
+            self.assertEqual(cm.exception.code, "nonce_expired")
+
+    def test_invalid_nonce_ttl_values_are_rejected_before_any_write(self) -> None:
+        gen_before = self.store.snapshot()["store_generation"]
+        for bad in (0, -5, True, 1.5, "60", AE.MAX_NONCE_TTL_SECONDS + 1):
+            with self.assertRaises(AE.MalformedRecordError, msg=repr(bad)) as cm:
+                self._issue_enroll_nonce(self.enforcer, bad)  # type: ignore[arg-type]
+            self.assertEqual(cm.exception.code, "invalid_nonce_ttl")
+            with self.assertRaises(AE.MalformedRecordError, msg=repr(bad)):
+                self.enforcer.issue_per_change_nonce(
+                    proposed_sha256=_sha("f"), ceremony_class="ordinary", now_utc=T0, nonce_ttl_seconds=bad  # type: ignore[arg-type]
+                )
+        self.assertEqual(self.store.snapshot()["store_generation"], gen_before)
+
+    def test_invalidate_with_explicit_ttl_only_tightens_the_stored_deadline(self) -> None:
+        nonce = self._issue_enroll_nonce(self.enforcer, 48 * 3600)
+        t_plus_2h = T0 + datetime.timedelta(hours=2)
+        # No explicit ttl: the stored 48h deadline governs, nothing is removed.
+        self.assertEqual(self.enforcer.invalidate_outstanding_nonces(now_utc=t_plus_2h), 0)
+        self.assertIn(nonce, self.store.snapshot()["outstanding_nonces"])
+        # Explicit shorter ttl tightens it administratively.
+        self.assertEqual(self.enforcer.invalidate_outstanding_nonces(now_utc=t_plus_2h, ttl_seconds=3600), 1)
+        self.assertNotIn(nonce, self.store.snapshot()["outstanding_nonces"])
+        with self.assertRaises(AE.MalformedRecordError):
+            self.enforcer.invalidate_outstanding_nonces(now_utc=t_plus_2h, ttl_seconds=0)
+
+    def test_legacy_nonce_is_never_spared_by_a_longer_explicit_cap(self) -> None:
+        """Round 2 (Astra M2): a 25h-old legacy nonce is expired under the 24h default even if the cap says 48h."""
+        nonce = self._issue_enroll_nonce(self.enforcer, None)
+        with self.store.locked():
+            st = self.store.load_verified_unlocked()
+            del st["outstanding_nonces"][nonce]["expires_at"]  # pre-#151 entry
+            self.store.commit_unlocked(st)
+        t25 = T0 + datetime.timedelta(hours=25)
+        self.assertEqual(self.enforcer.invalidate_outstanding_nonces(now_utc=t25, ttl_seconds=48 * 3600), 1)
+        self.assertNotIn(nonce, self.store.snapshot()["outstanding_nonces"])
+
+    def test_issuing_with_a_custom_ttl_prunes_unrelated_legacy_nonces_with_the_default_ttl(self) -> None:
+        legacy = self._issue_enroll_nonce(self.enforcer, None)
+        with self.store.locked():
+            st = self.store.load_verified_unlocked()
+            del st["outstanding_nonces"][legacy]["expires_at"]
+            self.store.commit_unlocked(st)
+        t25 = T0 + datetime.timedelta(hours=25)
+        for kind in ("per-change", "enrollment"):
+            with self.store.locked():  # re-seed a legacy nonce for each issuer
+                st = self.store.load_verified_unlocked()
+                st["outstanding_nonces"].setdefault(
+                    legacy,
+                    {"record_kind": "per-change", "host": KEY_HOST, "proposed_sha256": _sha("lg"),
+                     "ceremony_class": "ordinary", "issued_at": "2026-11-26T12:00:00Z"},
+                )
+                self.store.commit_unlocked(st)
+            if kind == "per-change":
+                self.enforcer.issue_per_change_nonce(
+                    proposed_sha256=_sha("g"), ceremony_class="ordinary", now_utc=t25, nonce_ttl_seconds=72 * 3600
+                )
+            else:
+                self._issue_enroll_nonce(self.enforcer, 72 * 3600, now=t25 + datetime.timedelta(minutes=1), grant_id="ci-g2")
+            self.assertNotIn(
+                legacy, self.store.snapshot()["outstanding_nonces"], f"legacy nonce spared by {kind} custom ttl"
+            )
+
+    def test_nonce_expiry_overflow_near_datetime_max_is_a_clean_domain_error_before_any_write(self) -> None:
+        near_max = datetime.datetime(9999, 12, 31, 23, 0, 0, tzinfo=datetime.timezone.utc)
+        gen_before = self.store.snapshot()["store_generation"]
+        with self.assertRaises(AE.MalformedRecordError) as cm_pc:
+            self.enforcer.issue_per_change_nonce(
+                proposed_sha256=_sha("ov"), ceremony_class="ordinary", now_utc=near_max, nonce_ttl_seconds=86400
+            )
+        self.assertEqual(cm_pc.exception.code, "invalid_nonce_ttl")
+        with self.assertRaises(AE.MalformedRecordError) as cm_en:
+            self._issue_enroll_nonce(self.enforcer, 86400, now=near_max)
+        self.assertEqual(cm_en.exception.code, "invalid_nonce_ttl")
+        snap = self.store.snapshot()
+        self.assertEqual(snap["store_generation"], gen_before)
+        self.assertEqual(snap["outstanding_nonces"], {})
+        self.assertNotEqual(snap.get("last_seen_utc"), "9999-12-31T23:00:00Z", "clock floor must not advance on refusal")
+
+    def test_invalidate_with_explicit_ttl_persists_the_tightened_deadline_for_surviving_nonces(self) -> None:
+        """Round 2 (Astra M2): the tightened `expires_at` outlives the invalidate call and is enforced on redemption."""
+        nonce = self._issue_enroll_nonce(self.enforcer, 48 * 3600)
+        t_10m = T0 + datetime.timedelta(minutes=10)
+        self.assertEqual(self.enforcer.invalidate_outstanding_nonces(now_utc=t_10m, ttl_seconds=3600), 0)
+        entry = self.store.snapshot()["outstanding_nonces"][nonce]
+        self.assertEqual(entry["issued_at"], "2026-11-26T12:00:00Z")
+        self.assertEqual(entry["expires_at"], "2026-11-26T13:00:00Z", "tightened deadline must be persisted")
+        # Never extended: a looser cap leaves the stored deadline untouched (and writes nothing).
+        gen = self.store.snapshot()["store_generation"]
+        self.assertEqual(self.enforcer.invalidate_outstanding_nonces(now_utc=t_10m, ttl_seconds=7200), 0)
+        self.assertEqual(self.store.snapshot()["outstanding_nonces"][nonce]["expires_at"], "2026-11-26T13:00:00Z")
+        self.assertEqual(self.store.snapshot()["store_generation"], gen)
+        # A subsequent, unrelated redemption call (no ttl cap anywhere) sees the tightened deadline.
+        with self.assertRaises(AE.NonceError) as cm:
+            self._fresh_enforcer().process_enrollment(
+                self._enrollment_record_for(nonce), now_utc=T0 + datetime.timedelta(hours=2)
+            )
+        self.assertEqual(cm.exception.code, "nonce_expired")
+        # ...while the same nonce would still have been accepted inside the tightened window.
+        nonce2 = self._issue_enroll_nonce(
+            self._fresh_enforcer(), 48 * 3600, now=T0 + datetime.timedelta(hours=3), grant_id="ci-tight"
+        )
+        self.assertEqual(
+            self.enforcer.invalidate_outstanding_nonces(
+                now_utc=T0 + datetime.timedelta(hours=3, minutes=1), ttl_seconds=3600
+            ),
+            0,
+        )
+        receipt = self._fresh_enforcer().process_enrollment(
+            self._enrollment_record_for(nonce2, grant_id="ci-tight"),
+            now_utc=T0 + datetime.timedelta(hours=3, minutes=30),
+        )
+        self.assertEqual(receipt.status, "accepted")
+
+    def test_invalidate_ttl_without_now_still_persists_tightening_for_legacy_nonces(self) -> None:
+        nonce = self._issue_enroll_nonce(self.enforcer, None)
+        with self.store.locked():
+            st = self.store.load_verified_unlocked()
+            del st["outstanding_nonces"][nonce]["expires_at"]
+            self.store.commit_unlocked(st)
+        self.assertEqual(self.enforcer.invalidate_outstanding_nonces(nonce="no-such-nonce", ttl_seconds=600), 0)
+        self.assertEqual(
+            self.store.snapshot()["outstanding_nonces"][nonce]["expires_at"], "2026-11-26T12:10:00Z"
+        )
+
+    def test_looser_cap_never_expires_a_live_nonce_issued_near_datetime_max(self) -> None:
+        """Round 3 (Astra L): `issued_at + cap` past `datetime.max` must not be read as "expired"."""
+        issued = datetime.datetime(9999, 12, 31, 12, 0, 0, tzinfo=datetime.timezone.utc)
+        nonce = self._issue_enroll_nonce(self.enforcer, 3600, now=issued)  # expires 13:00 the same day
+        now = issued + datetime.timedelta(minutes=5)
+        self.assertEqual(self.enforcer.invalidate_outstanding_nonces(now_utc=now, ttl_seconds=AE.MAX_NONCE_TTL_SECONDS), 0)
+        entry = self.store.snapshot()["outstanding_nonces"][nonce]
+        self.assertEqual(entry["expires_at"], "9999-12-31T13:00:00Z")
+        self.assertFalse(AE.ApprovalEnforcer._is_nonce_expired(entry, now, cap_ttl_seconds=AE.MAX_NONCE_TTL_SECONDS))
+        # A tighter cap that is representable still tightens (never extends).
+        self.assertEqual(self.enforcer.invalidate_outstanding_nonces(now_utc=now, ttl_seconds=600), 0)
+        self.assertEqual(self.store.snapshot()["outstanding_nonces"][nonce]["expires_at"], "9999-12-31T12:10:00Z")
+
+    # ---- Round 5: authenticated owner vetoes/rejections may use the reserved headroom ---------------------------
+
+    def _fresh_store_and_enforcer(self, label: str) -> None:
+        self.anchor = AE.InMemoryRollbackAnchor()
+        self.store_dir = self.tmp / f"replay-store-{label}"
+        self.store = AE.ReplayStore.provision(self.store_dir, KEY_HOST, anchor=self.anchor, baseline_goal=self.baseline)
+        self.enforcer = AE.ApprovalEnforcer(KEY_HOST, self.store)
+
+    def _assert_owner_veto_uses_reserved_headroom(self, build: Any, act: Any, *, expect_exc: Any = None) -> None:
+        """Calibrate the veto's resulting store size, then prove it only fits through the reserved headroom.
+
+        `build(self)` prepares state on the current `self.enforcer` and returns a context; `act(enf, ctx)` performs the
+        authenticated owner veto/reject (raising `expect_exc` AFTER a successful durable commit where the code path
+        legitimately does so). Ordinary writes are capped 1 byte below the post-veto size while the full cap leaves
+        50 bytes of room, so only `revocation=True` commits can land.
+        """
+
+        def _run(enf: Any) -> None:
+            try:
+                act(enf, ctx)
+            except Exception as exc:  # noqa: BLE001 - classification below
+                if expect_exc is None or not isinstance(exc, expect_exc):
+                    raise
+
+        ctx = build(self)
+        size_before = len(AE.jcs_dumps(self.store.snapshot()))
+        _run(self.enforcer)
+        size_after = len(AE.jcs_dumps(self.store.snapshot()))
+        self.assertNotEqual(size_before, size_after, "the veto must change the stored state")
+
+        self._fresh_store_and_enforcer("r5-" + str(size_after))
+        ctx = build(self)
+        before = copy.deepcopy(self.store.snapshot())
+        full_cap = max(size_before, size_after) + 50  # the pre-veto store must stay readable
+        small = AE.ReplayStore(
+            self.store_dir,
+            KEY_HOST,
+            anchor=self.anchor,
+            max_store_bytes=full_cap,
+            revocation_headroom_bytes=full_cap - (size_after - 1),
+        )
+        self.assertEqual(full_cap - small.revocation_headroom_bytes, size_after - 1)
+        enf = AE.ApprovalEnforcer(KEY_HOST, small)
+        # Control: an ordinary write of that size really is refused by the ordinary cap, leaving state untouched.
+        with self.assertRaises(AE.StoreRollbackError) as cm_ord:
+            enf.issue_per_change_nonce(proposed_sha256=_sha("ctl"), ceremony_class="ordinary", now_utc=T1)
+        self.assertEqual(cm_ord.exception.code, "store_size_cap_exceeded")
+        self.assertEqual(small.snapshot(), before)
+        # The authenticated owner veto still lands.
+        _run(enf)
+        after_snap = small.snapshot()
+        self.assertNotEqual(after_snap, before)
+        self.assertLessEqual(len(AE.jcs_dumps(after_snap)), full_cap)
+
+    def _hold_window_setup(self, *, strip_schema_version: bool = False) -> tuple[str, dict[str, Any], bytes]:
+        _, nonce, _ = self.enroll_active(grant_id="hold-g", mode="hold-window", hold_seconds=300, now_utc=T0)
+        prop, diff = make_ordinary_service_change(self.baseline, service_id="com.tendcf.held")
+        prop_hash = AE.canonical_sha256(prop)
+        app = self.make_app_bytes(
+            grant_id="hold-g", generation=1, application_seq=1, enrollment_nonce=nonce, proposed=prop
+        )
+        res = self.enforcer.process_standing_application(app, proposed_goal=prop, diff=diff, now_utc=T0)
+        self.assertEqual(res.decision, "held")
+        if strip_schema_version:  # simulate a genuine pre-upgrade hold on disk
+            with self.store.locked():
+                st = self.store.load_verified_unlocked()
+                st["pending_holds"][prop_hash].pop("proposed_schema_version", None)
+                self.store.commit_unlocked(st)
+        reject_rec = {
+            "schema_version": 9,
+            "record_kind": "per-change",
+            "host": KEY_HOST,
+            "signer": KEY_OWNER,
+            "sig_alg": "ed25519",
+            "baseline_sha256": AE.canonical_sha256(self.baseline),
+            "proposed_sha256": prop_hash,
+            "nonce": "stale-unissued-nonce-0000000000",
+            "approval_seq": 0,
+            "verdict": "reject",
+            "refused": ["supervision/service/com.tendcf.held"],
+            "ceremony_class": "baseline",
+        }
+        return prop_hash, prop, sign_json(reject_rec, SEED_OWNER)
+
+    def test_owner_hold_window_reject_uses_reserved_headroom_when_ordinary_writes_are_refused(self) -> None:
+        def build(t: Any) -> Any:
+            return t._hold_window_setup()
+
+        def act(enf: Any, ctx: Any) -> None:
+            prop_hash, _prop, reject_bytes = ctx
+            res = enf.process_per_change(reject_bytes, now_utc=T1)
+            self.assertEqual(res.decision, "rejected")
+            self.assertEqual(len(res.cancelled_holds), 1)
+            self.assertNotIn(prop_hash, enf.store.snapshot()["pending_holds"])
+            self.assertIn(prop_hash, enf.store.snapshot()["persisted_rejects"])
+
+        self._assert_owner_veto_uses_reserved_headroom(build, act)
+
+    def test_owner_legacy_hold_veto_and_its_promotion_use_reserved_headroom(self) -> None:
+        # (a) preserved authenticated veto on a legacy hold lacking proposed_schema_version (commit, then ambiguity error)
+        def build_a(t: Any) -> Any:
+            return t._hold_window_setup(strip_schema_version=True)
+
+        def act_a(enf: Any, ctx: Any) -> None:
+            _h, _p, reject_bytes = ctx
+            enf.process_per_change(reject_bytes, now_utc=T1)
+
+        self._assert_owner_veto_uses_reserved_headroom(build_a, act_a, expect_exc=AE.MalformedRecordError)
+
+        # (b) promotion of that preserved veto into persisted_rejects once hash-bound bytes resolve the family
+        self._fresh_store_and_enforcer("r5-promo-src")
+
+        def build_b(t: Any) -> Any:
+            ctx = t._hold_window_setup(strip_schema_version=True)
+            t.enforcer.confirm_hold_displayed(ctx[0], now_mono=1000.0, boot_epoch=EPOCH_1)
+            with contextlib.suppress(AE.MalformedRecordError):
+                t.enforcer.process_per_change(ctx[2], now_utc=T1)
+            self.assertIn(ctx[0], t.store.snapshot()["pending_legacy_vetoes"])
+            return ctx
+
+        def act_b(enf: Any, ctx: Any) -> None:
+            prop_hash, prop, _rb = ctx
+            with contextlib.suppress(AE.ReplayError):
+                enf.complete_hold_window(
+                    prop_hash,
+                    proposed_goal=prop,
+                    now_utc=T1 + datetime.timedelta(seconds=120),
+                    now_mono=1400.0,
+                    boot_epoch=EPOCH_1,
+                )
+            self.assertIn(prop_hash, enf.store.snapshot()["persisted_rejects"])
+
+        self._assert_owner_veto_uses_reserved_headroom(build_b, act_b)
+
+    def test_owner_per_change_reject_uses_reserved_headroom(self) -> None:
+        def build(t: Any) -> Any:
+            prop, diff = make_ordinary_service_change(t.baseline, service_id="com.tendcf.rej")
+            prop_hash = AE.canonical_sha256(prop)
+            nonce = t.enforcer.issue_per_change_nonce(proposed_sha256=prop_hash, ceremony_class="ordinary", now_utc=T0)
+            rec = {
+                "schema_version": 9,
+                "record_kind": "per-change",
+                "host": KEY_HOST,
+                "signer": KEY_OWNER,
+                "sig_alg": "ed25519",
+                "baseline_sha256": AE.canonical_sha256(t.baseline),
+                "proposed_sha256": prop_hash,
+                "nonce": nonce,
+                "approval_seq": 1,
+                "verdict": "reject",
+                "refused": ["supervision/service/com.tendcf.rej"],
+                "ceremony_class": "ordinary",
+            }
+            return prop_hash, sign_json(rec, SEED_OWNER), prop, diff
+
+        def act(enf: Any, ctx: Any) -> None:
+            prop_hash, raw, prop, diff = ctx
+            res = enf.process_per_change(raw, proposed_goal=prop, diff=diff, now_utc=T1)
+            self.assertEqual(res.decision, "rejected")
+            self.assertIn(prop_hash, enf.store.snapshot()["persisted_rejects"])
+
+        self._assert_owner_veto_uses_reserved_headroom(build, act)
 
 
 if __name__ == "__main__":
