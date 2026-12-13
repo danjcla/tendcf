@@ -283,6 +283,12 @@ class DeviceConfig:
     bootstrap_owner_keys: tuple[str, ...] = ()
     rollback_anchor_path: str | None = None
     generations_root: str | None = None
+    # Additive device-pinned production hardening (all default `False`; omitted from `device-config.json` when `False`):
+    # N1 refuse `TENDCF_ALLOW_SIMULATED_ANCHOR` / `allow_same_fs_anchor` and require an independent anchor;
+    # E4 refuse every `standing-*` / hold path on the device; N2 require `briefing_sha256` on every v11 per-change accept.
+    disallow_simulated_anchor: bool = False
+    disallow_standing_grants: bool = False
+    require_briefing_sha256: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -300,6 +306,12 @@ class DeviceConfig:
             out["rollback_anchor_path"] = self.rollback_anchor_path
         if self.generations_root is not None:
             out["generations_root"] = self.generations_root
+        if self.disallow_simulated_anchor:
+            out["disallow_simulated_anchor"] = True
+        if self.disallow_standing_grants:
+            out["disallow_standing_grants"] = True
+        if self.require_briefing_sha256:
+            out["require_briefing_sha256"] = True
         return out
 
     @classmethod
@@ -318,6 +330,9 @@ class DeviceConfig:
             "bootstrap_owner_keys",
             "rollback_anchor_path",
             "generations_root",
+            "disallow_simulated_anchor",
+            "disallow_standing_grants",
+            "require_briefing_sha256",
         }
         required = {"schema_version", "host_id", "host_key", "max_schema_version", "created_at"}
         if not required.issubset(doc.keys()) or not set(doc.keys()).issubset(allowed):
@@ -382,6 +397,15 @@ class DeviceConfig:
                     code="integrity_error",
                 )
             gens_root_str = raw_gens.rstrip("/")
+        pinned_flags: dict[str, bool] = {}
+        for flag_name in ("disallow_simulated_anchor", "disallow_standing_grants", "require_briefing_sha256"):
+            raw_flag = doc.get(flag_name, False)
+            if not isinstance(raw_flag, bool):
+                raise DeviceValidateError(
+                    f"REFUSED: device-config.{flag_name} must be a JSON boolean when present",
+                    code="integrity_error",
+                )
+            pinned_flags[flag_name] = raw_flag
         created_at = doc["created_at"]
         try:
             _TUF.parse_utc_timestamp(created_at, label="device-config.created_at")
@@ -396,6 +420,9 @@ class DeviceConfig:
             bootstrap_owner_keys=boot_keys,
             rollback_anchor_path=anchor_path_str,
             generations_root=gens_root_str,
+            disallow_simulated_anchor=pinned_flags["disallow_simulated_anchor"],
+            disallow_standing_grants=pinned_flags["disallow_standing_grants"],
+            require_briefing_sha256=pinned_flags["require_briefing_sha256"],
         )
 
 
@@ -2302,8 +2329,20 @@ def _bootstrap_device_config(
     expected_supervisor: str | None,
     bootstrap_owner_keys: Sequence[str],
     current_time: datetime.datetime,
+    disallow_simulated_anchor: bool = False,
+    disallow_standing_grants: bool = False,
+    require_briefing_sha256: bool = False,
 ) -> DeviceConfig:
     """Validate first-adoption identity and trust inputs without touching state."""
+    for flag_name, flag_val in (
+        ("disallow_simulated_anchor", disallow_simulated_anchor),
+        ("disallow_standing_grants", disallow_standing_grants),
+        ("require_briefing_sha256", require_briefing_sha256),
+    ):
+        if not isinstance(flag_val, bool):
+            raise DeviceValidateError(
+                f"REFUSED: {flag_name} must be a boolean", code="usage_error", exit_code=EXIT_USAGE
+            )
     if max_schema_version is None:
         max_schema_version = _default_installed_max_schema_version()
     host_id = _validate_host_id(host_id)
@@ -2348,6 +2387,9 @@ def _bootstrap_device_config(
         expected_supervisor=expected_supervisor,
         created_at=_TUF.format_utc_timestamp(current_time),
         bootstrap_owner_keys=boot_keys_tuple,
+        disallow_simulated_anchor=disallow_simulated_anchor,
+        disallow_standing_grants=disallow_standing_grants,
+        require_briefing_sha256=require_briefing_sha256,
     )
 
 
@@ -2416,8 +2458,15 @@ def init_device_state(
     rollback_anchor_path: Path | None = None,
     generations_root: Path | None = None,
     now: datetime.datetime | None = None,
+    disallow_simulated_anchor: bool = False,
+    disallow_standing_grants: bool = False,
+    require_briefing_sha256: bool = False,
 ) -> dict[str, Any]:
     """Initialize device `<state_dir>` (`0700`, owned by `geteuid()`) with verified `trusted-root.json` and `device-config.json`.
+
+    The optional device-pinned production flags (`disallow_simulated_anchor` `N1`, `disallow_standing_grants` `E4`,
+    `require_briefing_sha256` `N2`) are persisted in `device-config.json`; with `disallow_simulated_anchor` an
+    independent anchor must already be resolvable (given or externally pinned) and is validated BEFORE any write.
 
     Resumes cleanly ONLY if an earlier interrupted `init` wrote the exact same `bootstrap_root_bytes`
     without yet writing `device-config.json`, `hwm.json`, or `current` (Astra L1).
@@ -2430,6 +2479,9 @@ def init_device_state(
         expected_supervisor=expected_supervisor,
         bootstrap_owner_keys=bootstrap_owner_keys,
         current_time=current_time,
+        disallow_simulated_anchor=disallow_simulated_anchor,
+        disallow_standing_grants=disallow_standing_grants,
+        require_briefing_sha256=require_briefing_sha256,
     )
     host_id, host_key = cfg.host_id, cfg.host_key
     try:
@@ -2438,6 +2490,16 @@ def init_device_state(
         raise DeviceValidateError(str(exc), code="tuf_error") from exc
 
     abs_state = _resolve_state_dir(state_dir, must_exist=False)
+    # Read-only already-initialized probe BEFORE any directory/lock creation: a repeated `init` (even one that omits or
+    # contradicts an existing device's N1 pin, or whose independent volume has vanished) must not create `generations/`
+    # or open/chmod `lock`. The authoritative re-check under the lock below still closes the concurrent-init race.
+    if os.path.isdir(os.fspath(abs_state)) and any(
+        os.path.lexists(os.fspath(abs_state / name)) for name in ("device-config.json", "hwm.json", "current")
+    ):
+        raise DeviceValidateError(
+            f"REFUSED: device state directory {abs_state} is already initialized",
+            code="already_initialized",
+        )
     normalized_anchor_str: str | None = None
     if rollback_anchor_path is not None:
         if not rollback_anchor_path.is_absolute():
@@ -2470,6 +2532,14 @@ def init_device_state(
                 exit_code=EXIT_USAGE,
             )
         normalized_anchor_str = os.fspath(resolved_anchor)
+    if cfg.disallow_simulated_anchor:
+        # N1: prove a real independent anchor (not the simulation opt-in, not a same-st_dev stale mountpoint) BEFORE any write.
+        _resolve_rollback_anchor(
+            abs_state,
+            dataclasses.replace(cfg, rollback_anchor_path=normalized_anchor_str),
+            allow_absent_state=True,
+            create_parent=False,
+        )
     resolved_gens_path = (
         _validate_generations_root(abs_state, generations_root, create=True)
         if generations_root is not None else None
@@ -2523,11 +2593,11 @@ def init_device_state(
             cfg,
             rollback_anchor_path=normalized_anchor_str,
             generations_root=os.fspath(resolved_gens_path) if resolved_gens_path is not None else None,
-        )
+        )  # `dataclasses.replace` keeps the pinned N1/E4/N2 flags set by `_bootstrap_device_config`
         _atomic_write_file_strict(abs_state / "roots" / f"{verified_root.version}.root.json", verified_root.raw_bytes, mode=0o600)
         _atomic_write_file_strict(root_path, verified_root.raw_bytes, mode=0o600)
         _atomic_write_file_strict(cfg_path, _TUF.jcs_bytes(cfg.to_dict()), mode=0o600)
-        return {
+        init_report: dict[str, Any] = {
             "status": "initialized",
             "state_dir": str(abs_state),
             "host_id": host_id,
@@ -2539,6 +2609,11 @@ def init_device_state(
             "max_schema_version": cfg.max_schema_version,
             "expected_supervisor": expected_supervisor,
         }
+        # Pinned flags are reported only when set so the legacy report shape is unchanged for ordinary devices.
+        for pinned_name in ("disallow_simulated_anchor", "disallow_standing_grants", "require_briefing_sha256"):
+            if getattr(cfg, pinned_name):
+                init_report[pinned_name] = True
+        return init_report
 
 
 def _discover_root_updates(
@@ -4222,8 +4297,13 @@ def _validate_anchor_path_and_parent_nonmutating(
     allow_same_fs_anchor: bool = False,
     allow_absent_state: bool = False,
     create_leaf_dir: bool = False,
+    disallow_simulated: bool = False,
 ) -> Path:
     """Validate an independent file rollback anchor path WITHOUT ever chmodding an existing directory (H5 + M1).
+
+    `disallow_simulated=True` (device-pinned `N1`) makes the same-`st_dev` refusal unconditional: neither
+    `allow_same_fs_anchor` nor `TENDCF_ALLOW_SIMULATED_ANCHOR=1` can relax it, so a missing or unmounted independent
+    volume (whose mountpoint directory lives on the state volume) fails closed before any directory is created.
 
     Order of checks (all read-only before any mkdir):
       1. Absolute path, non-empty filename, no NUL, leaf not a symlink.
@@ -4235,6 +4315,11 @@ def _validate_anchor_path_and_parent_nonmutating(
       5. If `anchor_path.parent` does NOT exist and `create_leaf_dir=True`, require its parent
          directory to already exist and `os.mkdir(anchor_path.parent, 0o700)` + fsync both dirs.
     """
+    if disallow_simulated and allow_same_fs_anchor:
+        raise DeviceValidateError(
+            "REFUSED: this device pins disallow_simulated_anchor; same-filesystem/simulated rollback anchors are never permitted",
+            code="simulated_anchor_disallowed",
+        )
     if not anchor_path.is_absolute():
         raise DeviceValidateError("REFUSED: rollback anchor path must be absolute", code="rollback_anchor_invalid")
     if "\x00" in os.fspath(anchor_path) or not anchor_path.name:
@@ -4281,9 +4366,18 @@ def _validate_anchor_path_and_parent_nonmutating(
         st_anc = probe.stat()
     except OSError as exc:
         raise DeviceValidateError(f"REFUSED: cannot stat rollback anchor ancestor: {exc}", code="rollback_anchor_unavailable") from exc
-    if st_state.st_dev == st_anc.st_dev and not (
+    # N1: when the device pins `disallow_simulated_anchor`, the environment variable is never even consulted.
+    simulation_opt_in = (not disallow_simulated) and (
         allow_same_fs_anchor or os.environ.get("TENDCF_ALLOW_SIMULATED_ANCHOR") == "1"
-    ):
+    )
+    if st_state.st_dev == st_anc.st_dev and disallow_simulated:
+        raise DeviceValidateError(
+            "REFUSED: rollback anchor shares filesystem/snapshot domain with state_dir (same st_dev) on a device that pins "
+            "disallow_simulated_anchor; the independent anchor volume is missing, unmounted, or not independent "
+            "(TENDCF_ALLOW_SIMULATED_ANCHOR and allow_same_fs_anchor are ignored on this device)",
+            code="rollback_anchor_same_domain",
+        )
+    if st_state.st_dev == st_anc.st_dev and not simulation_opt_in:
         raise DeviceValidateError(
             "REFUSED: file rollback anchor shares filesystem/snapshot domain with state_dir (same st_dev); "
             "mount an independent rollback domain, supply a hardware RollbackAnchor, or opt into test simulation "
@@ -8606,6 +8700,12 @@ def _resolve_rollback_anchor(
     create_parent: bool = False,
 ) -> Any:
     """Resolve an independent monotonic RollbackAnchor strictly outside `<state_dir>` with unified conflict refusal (R5 H1 + H3 + M1)."""
+    if cfg.disallow_simulated_anchor and allow_same_fs_anchor:
+        # N1: a device that pins `disallow_simulated_anchor` refuses the simulation opt-in outright (no I/O has happened).
+        raise DeviceValidateError(
+            "REFUSED: this device pins disallow_simulated_anchor; same-filesystem/simulated rollback anchors are never permitted",
+            code="simulated_anchor_disallowed",
+        )
     pinned_sources: list[tuple[str, Path]] = _discover_pinned_anchor_paths(abs_state, cfg)
     if cfg.rollback_anchor_path is not None:
         pinned_sources.append(("device-config", Path(cfg.rollback_anchor_path)))
@@ -8643,6 +8743,7 @@ def _resolve_rollback_anchor(
                 allow_same_fs_anchor=allow_same_fs_anchor,
                 allow_absent_state=allow_absent_state,
                 create_leaf_dir=create_parent,
+                disallow_simulated=cfg.disallow_simulated_anchor,
             )
             return _StrictFileRollbackAnchor(
                 resolved,
@@ -8683,6 +8784,7 @@ def _resolve_rollback_anchor(
         allow_same_fs_anchor=allow_same_fs_anchor,
         allow_absent_state=allow_absent_state,
         create_leaf_dir=create_parent,
+        disallow_simulated=cfg.disallow_simulated_anchor,
     )
     return _StrictFileRollbackAnchor(
         resolved,
@@ -8708,6 +8810,12 @@ def _inspect_independent_witness_state(
     """
     pinned_external = _discover_pinned_anchor_paths(abs_state, cfg)
     if rollback_anchor is None and rollback_anchor_path is None and cfg.rollback_anchor_path is None and not pinned_external:
+        if cfg.disallow_simulated_anchor:
+            # N1: a production-pinned device never treats "no anchor configured" as a legitimately absent witness.
+            raise DeviceValidateError(
+                "REFUSED: this device pins disallow_simulated_anchor but no independent rollback anchor is configured or externally pinned",
+                code="rollback_anchor_unavailable",
+            )
         return "absent"
     anchor = _resolve_rollback_anchor(
         abs_state,
@@ -8768,6 +8876,118 @@ def _check_independent_enrollment_witness(
     if state == "pending":
         return not allow_provisioning_pending
     return False
+
+
+def _load_device_config_if_present(abs_state: Path) -> DeviceConfig | None:
+    """Read `device-config.json` WITHOUT taking the state lock; `None` only when no config exists (uninitialized)."""
+    if not os.path.lexists(os.fspath(abs_state / "device-config.json")):
+        return None
+    return _load_device_config(abs_state)
+
+
+def _require_standing_grants_allowed(cfg: DeviceConfig, *, what: str) -> None:
+    """E4: refuse every `standing-*` / hold path on a device that pins `disallow_standing_grants` (no store is opened)."""
+    if cfg.disallow_standing_grants:
+        raise DeviceValidateError(
+            f"REFUSED: this device pins disallow_standing_grants; {what} is never permitted (per-change owner consent only)",
+            code="standing_grants_disallowed",
+        )
+
+
+def _preflight_no_standing_state_readonly(
+    abs_state: Path,
+    cfg: DeviceConfig | None,
+    *,
+    rollback_anchor: Any | None = None,
+    rollback_anchor_path: Path | None = None,
+    allow_same_fs_anchor: bool = False,
+    what: str,
+) -> None:
+    """E4 read-only preflight run BEFORE the writable state lock / writable store lock is taken.
+
+    Opens the approval store strictly read-only (`inspect_readonly`: no lock file creation, no `fchmod`) and refuses with
+    `standing_grant_present` if a device that pins `disallow_standing_grants` holds standing state. Any OTHER store problem is left
+    to the locked path (which re-checks E4 and raises the precise error); this only short-circuits the E4 case with zero writes.
+    """
+    if cfg is None or not cfg.disallow_standing_grants or not _is_approval_store_present(abs_state):
+        return
+    try:
+        store = _open_approval_store(
+            abs_state,
+            cfg,
+            create_if_missing=False,
+            rollback_anchor=rollback_anchor,
+            rollback_anchor_path=rollback_anchor_path,
+            allow_same_fs_anchor=allow_same_fs_anchor,
+            read_only=True,
+        )
+        snap = store.inspect_readonly(allow_voided=False, require_private=True)
+    except (DeviceValidateError, _AE.EnforcementError):
+        return
+    _enforce_no_standing_state(cfg, snap, what=what)
+
+
+def _require_n1_consent_provisioned(cfg: DeviceConfig, *, approval_present: bool, consent_enrolled: bool, what: str) -> None:
+    """N1: a device that pins `disallow_simulated_anchor` may actuate ONLY once consent is positively provisioned.
+
+    An independent anchor directory alone is not enough: the approval store must exist AND the independent witness (or the
+    enrolled marker) must show enrollment. Otherwise a signed push-only goal with local consent disabled would slip through.
+    """
+    if cfg.disallow_simulated_anchor and not (approval_present and consent_enrolled):
+        raise DeviceValidateError(
+            f"REFUSED: this device pins disallow_simulated_anchor; {what} requires a provisioned and enrolled Step 9 approval store "
+            "(run `configure-consent` + `propose`/`accept` first); push-only actuation is never permitted here",
+            code="consent_required",
+        )
+
+
+def _gate_device_policy(
+    abs_state: Path,
+    *,
+    cfg: DeviceConfig | None = None,
+    rollback_anchor: Any | None = None,
+    rollback_anchor_path: Path | None = None,
+    allow_same_fs_anchor: bool = False,
+    allow_absent_state: bool = False,
+    standing: str | None = None,
+    anchor_dir_may_be_absent: bool = False,
+) -> DeviceConfig | None:
+    """Device-pinned production gate (`N1` + `E4`) run BEFORE the state lock, staging, quarantine or any store/anchor write.
+
+    Strictly read-only. `standing` (a short description of the refused operation) makes `E4` refuse first. When the device
+    pins `disallow_simulated_anchor`, the anchor is resolved through the non-mutating validator so a missing/unmounted B1
+    volume, a same-`st_dev` anchor, `allow_same_fs_anchor=True`, or an unconfigured anchor fails closed with an
+    `integrity`-class code (`TENDCF_ALLOW_SIMULATED_ANCHOR` is ignored). Returns the config it consulted (`None` if uninitialized).
+    """
+    eff_cfg = cfg if cfg is not None else _load_device_config_if_present(abs_state)
+    if eff_cfg is None:
+        return None
+    if standing is not None:
+        _require_standing_grants_allowed(eff_cfg, what=standing)
+    if eff_cfg.disallow_simulated_anchor:
+        gate_anchor = _resolve_rollback_anchor(
+            abs_state,
+            eff_cfg,
+            rollback_anchor=rollback_anchor,
+            rollback_anchor_path=rollback_anchor_path,
+            allow_same_fs_anchor=allow_same_fs_anchor,
+            allow_absent_state=allow_absent_state,
+            create_parent=False,
+        )
+        # The non-mutating path validator only probes the nearest EXISTING ancestor's `st_dev`; if the private anchor directory
+        # itself vanished while its independent volume stayed mounted that probe passes. Protected operations must not proceed
+        # (and so must not create/chmod lock, staging or quarantine state) without the accessible private anchor directory.
+        if (
+            isinstance(gate_anchor, _StrictFileRollbackAnchor)
+            and not (anchor_dir_may_be_absent or allow_absent_state)
+            and not os.path.isdir(os.fspath(gate_anchor.path.parent))
+        ):
+            raise DeviceValidateError(
+                f"REFUSED: this device pins disallow_simulated_anchor but the private rollback anchor directory "
+                f"{gate_anchor.path.parent} is missing or inaccessible",
+                code="rollback_anchor_unavailable",
+            )
+    return eff_cfg
 
 
 def _extract_owners_for_authority_pin(
@@ -9749,6 +9969,13 @@ def configure_device_consent(
 ) -> dict[str, Any]:
     """Upgrade an existing Step 6 installation with Step 9 consent configuration and authorize initial anchor provisioning (R9 M4 + R8 M1)."""
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    # N1: refuse BEFORE the state lock (which creates/fchmods `<state_dir>/lock`) on a device that pins `disallow_simulated_anchor`.
+    _gate_device_policy(
+        abs_state,
+        rollback_anchor_path=rollback_anchor_path,
+        allow_same_fs_anchor=allow_same_fs_anchor,
+        anchor_dir_may_be_absent=True,  # `configure-consent` is the step that provisions the private anchor directory
+    )
     with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
         cfg = _load_device_config(abs_state)
         pinned_external = _discover_pinned_anchor_paths(abs_state, cfg)
@@ -9828,15 +10055,11 @@ def configure_device_consent(
                     parsed_boot.append(vk)
             new_boot_keys = tuple(sorted(parsed_boot))
 
-        new_cfg = DeviceConfig(
-            host_id=cfg.host_id,
-            host_key=cfg.host_key,
-            max_schema_version=cfg.max_schema_version,
-            expected_supervisor=cfg.expected_supervisor,
-            created_at=cfg.created_at,
+        # `dataclasses.replace` (never a field-by-field rebuild) so device-pinned N1/E4/N2 flags can never be dropped here.
+        new_cfg = dataclasses.replace(
+            cfg,
             bootstrap_owner_keys=new_boot_keys,
             rollback_anchor_path=new_anchor_str,
-            generations_root=cfg.generations_root,
         )
         # R9 M4 + R8 M1 + R6 H3/H4: Inspect the independent anchor BEFORE updating config (still refusing enrolled/foreign/corrupt witnesses!).
         # Only write immutable `provisioning_pending: true` intent once at least one eligible owner exists;
@@ -9844,7 +10067,9 @@ def configure_device_consent(
         # with exact baseline & HWM checks while keeping non-empty pending intents strictly immutable!
         provisioning_authorized = False
         migrated_empty_owner_intent = False
-        if new_cfg.rollback_anchor_path is not None or pinned_external:
+        # N1: a device that pins `disallow_simulated_anchor` ALWAYS proves an independent anchor here, even when neither a
+        # configured path nor an external pin exists (the resolver then refuses with `rollback_anchor_unavailable`).
+        if new_cfg.rollback_anchor_path is not None or pinned_external or new_cfg.disallow_simulated_anchor:
             anchor = _resolve_rollback_anchor(
                 abs_state,
                 new_cfg,
@@ -10857,6 +11082,20 @@ def verify_and_apply_release(
 ) -> dict[str, Any]:
     """Verify a signed TUF release (directory or per-host bundle) and atomically apply it to `<state_dir>`."""
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    gate_cfg_push = _gate_device_policy(
+        abs_state,
+        rollback_anchor=rollback_anchor,
+        rollback_anchor_path=rollback_anchor_path,
+        allow_same_fs_anchor=allow_same_fs_anchor,
+    )
+    if gate_cfg_push is not None and gate_cfg_push.disallow_simulated_anchor and not dry_run:
+        # N1: push-only actuation is never permitted on a production-pinned device; refuse before staging/lock writes
+        # (the same refusal is re-checked under the lock below against the config actually loaded there).
+        raise DeviceValidateError(
+            "REFUSED: this device pins disallow_simulated_anchor; push-only apply is never permitted "
+            "(use `propose` + `accept` after `configure-consent`)",
+            code="consent_required",
+        )
     abs_proj = _resolve_output_abs_path(projection_out, label="projection_out")
     abs_pol = _resolve_output_abs_path(policy_symlink, label="policy_symlink")
 
@@ -10884,6 +11123,14 @@ def verify_and_apply_release(
                 )
             try:
                 cfg_now = _load_device_config(abs_state)
+                if not dry_run and cfg_now.disallow_simulated_anchor:
+                    # N1: push-only `apply` can never commit on a production-pinned device (consent must be provisioned and
+                    # the release must arrive through `propose` + `accept`), even if no store/witness exists yet.
+                    raise DeviceValidateError(
+                        "REFUSED: this device pins disallow_simulated_anchor; push-only apply is never permitted "
+                        "(use `propose` + `accept` after `configure-consent`)",
+                        code="consent_required",
+                    )
                 # H1: Consult BOTH local enrollment state AND independent rollback anchor witness
                 # BEFORE taking any push-only branch (survives full state-volume restore!).
                 if not dry_run:
@@ -11321,8 +11568,15 @@ def propose_release(
 
     Never promotes `current`, `hwm.json`, `trusted-root.json`, or `projection_out`.
     """
+    abs_state_prop = _resolve_state_dir(state_dir, must_exist=True)
+    _gate_device_policy(
+        abs_state_prop,
+        rollback_anchor=rollback_anchor,
+        rollback_anchor_path=rollback_anchor_path,
+        allow_same_fs_anchor=allow_same_fs_anchor,
+    )
     return _propose_or_preview_release(
-        _resolve_state_dir(state_dir, must_exist=True),
+        abs_state_prop,
         release_source=release_source,
         is_bundle=is_bundle,
         revoked_versions=revoked_versions,
@@ -11380,6 +11634,9 @@ def preview_release(
     expected_supervisor: str | None = None,
     bootstrap_owner_keys: Sequence[str] = (),
     generations_root: Path | None = None,
+    disallow_simulated_anchor: bool = False,
+    disallow_standing_grants: bool = False,
+    require_briefing_sha256: bool = False,
 ) -> dict[str, Any]:
     """Read-only Step 9 preview. Skip nonce issuance and anchor authority-pin write checks.
 
@@ -11407,6 +11664,9 @@ def preview_release(
             expected_supervisor=expected_supervisor,
             bootstrap_owner_keys=bootstrap_owner_keys,
             current_time=now,
+            disallow_simulated_anchor=disallow_simulated_anchor,
+            disallow_standing_grants=disallow_standing_grants,
+            require_briefing_sha256=require_briefing_sha256,
         )
         try:
             _TUF.verify_root_chain(bootstrap_root_bytes, root_updates=(), now=now)
@@ -11417,7 +11677,13 @@ def preview_release(
             bootstrap_config = dataclasses.replace(bootstrap_config, generations_root=os.fspath(resolved))
     else:
         bootstrap_options = (host_id, host_key, max_schema_version, expected_supervisor, generations_root)
-        if any(value is not None for value in bootstrap_options) or bootstrap_owner_keys:
+        if (
+            any(value is not None for value in bootstrap_options)
+            or bootstrap_owner_keys
+            or disallow_simulated_anchor
+            or disallow_standing_grants
+            or require_briefing_sha256
+        ):
             raise DeviceValidateError(
                 "REFUSED: bootstrap preview settings require an explicit trusted bootstrap root",
                 code="usage_error",
@@ -11425,6 +11691,14 @@ def preview_release(
             )
         abs_state = _resolve_state_dir(state_dir, must_exist=True)
 
+    _gate_device_policy(
+        abs_state,
+        cfg=bootstrap_config,
+        rollback_anchor=rollback_anchor,
+        rollback_anchor_path=rollback_anchor_path,
+        allow_same_fs_anchor=allow_same_fs_anchor,
+        allow_absent_state=bootstrap_config is not None,
+    )
     result = _propose_or_preview_release(
         abs_state,
         release_source=release_source,
@@ -11856,9 +12130,25 @@ def accept_release(
 ) -> dict[str, Any]:
     """Step 9 `accept`: verify signed TUF release, enforce signed approval record via `approval_enforce.py`, and activate atomically."""
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    _gate_device_policy(
+        abs_state,
+        rollback_anchor=rollback_anchor,
+        rollback_anchor_path=rollback_anchor_path,
+        allow_same_fs_anchor=allow_same_fs_anchor,
+    )
     # R4 H3 + M2: Convert relative output paths without realpath collapse and validate original ancestors BEFORE reserving tx!
     abs_proj = _resolve_output_abs_path(projection_out, label="projection_out")
     abs_pol = _resolve_output_abs_path(policy_symlink, label="policy_symlink")
+    # E4 (device-pinned): refuse every non-`per-change` record kind (`standing-application`, and any future `standing-*`)
+    # BEFORE staging, the state lock, the approval store or signer evaluation, regardless of who signed the record.
+    gate_cfg = _load_device_config_if_present(abs_state)
+    if gate_cfg is not None and gate_cfg.disallow_standing_grants:
+        try:
+            gate_shape = _AE.validate_approval_record_shape(_AE.parse_strict_json(record_bytes))
+        except _AE.EnforcementError as exc:
+            raise _map_enforcement_error(exc) from exc
+        if gate_shape["record_kind"] != "per-change":
+            _require_standing_grants_allowed(gate_cfg, what=f"accept of a {gate_shape['record_kind']!r} record")
 
     with _staged_release_dir(
         abs_state,
@@ -11898,6 +12188,23 @@ def accept_release(
                     raise DeviceValidateError(
                         f"REFUSED: accept expects 'per-change' or 'standing-application', got {record_kind!r} (use `enroll` for standing-enrollment)",
                         code="wrong_record_kind",
+                    )
+
+                # E4 again under the lock with the verified (not pre-lock) config, still before the approval store is opened.
+                if record_kind != "per-change":
+                    _require_standing_grants_allowed(vc.cfg, what=f"accept of a {record_kind!r} record")
+                # N2 (device-pinned): EVERY v11 per-change accept (including `ordinary`) must bind `briefing_sha256`;
+                # when present it is verified against the authoritative briefing by the shared path below.
+                if (
+                    record_kind == "per-change"
+                    and vc.cfg.require_briefing_sha256
+                    and int(vc.goal_doc["schema_version"]) >= 11
+                    and rec_shape["verdict"] == "accept"
+                    and "briefing_sha256" not in rec_shape
+                ):
+                    raise DeviceValidateError(
+                        "REFUSED: this device pins require_briefing_sha256; every v11 per-change accept must bind briefing_sha256",
+                        code="missing_briefing_sha256",
                     )
 
                 store = _open_approval_store(
@@ -12261,8 +12568,17 @@ def issue_enrollment_nonce_for_device(
 ) -> dict[str, Any]:
     """Issue a single-use standing-enrollment ceremony nonce against `<state_dir>/approval` (M7 + R4 M4: validates BEFORE provisioning)."""
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    _gate_device_policy(
+        abs_state,
+        rollback_anchor=rollback_anchor,
+        rollback_anchor_path=rollback_anchor_path,
+        allow_same_fs_anchor=allow_same_fs_anchor,
+        standing="standing-enrollment nonce issuance",
+    )
     with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
         cfg = _load_device_config(abs_state)
+        # E4 re-check under the lock against the freshly loaded config (closes the pre-lock TOCTOU window).
+        _require_standing_grants_allowed(cfg, what="standing-enrollment nonce issuance")
         hwm_path = abs_state / "hwm.json"
         if not os.path.lexists(os.fspath(hwm_path)):
             raise DeviceValidateError("REFUSED: standing-enrollment requires an applied baseline", code="no_applied_baseline")
@@ -12353,10 +12669,19 @@ def enroll_standing_grant(
 ) -> dict[str, Any]:
     """Process a signed `standing-enrollment` (active grant, Option B redelivery, or revocation)."""
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    _gate_device_policy(
+        abs_state,
+        rollback_anchor=rollback_anchor,
+        rollback_anchor_path=rollback_anchor_path,
+        allow_same_fs_anchor=allow_same_fs_anchor,
+        standing="standing-grant enrollment",
+    )
     with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
         current_time = _sample_utc(now, clock_fn)
         try:
             cfg = _load_device_config(abs_state)
+            # E4 re-check under the lock against the freshly loaded config (closes the pre-lock TOCTOU window).
+            _require_standing_grants_allowed(cfg, what="standing-grant enrollment")
             hwm_path = abs_state / "hwm.json"
             if not os.path.lexists(os.fspath(hwm_path)):
                 raise DeviceValidateError("REFUSED: standing-enrollment requires an applied baseline", code="no_applied_baseline")
@@ -12419,6 +12744,13 @@ def render_hold_briefing_for_device(
     `hold-confirm --hold-id <hold_id> --briefing-sha256 <briefing_sha256>`.
     """
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    _gate_device_policy(
+        abs_state,
+        rollback_anchor=rollback_anchor,
+        rollback_anchor_path=rollback_anchor_path,
+        allow_same_fs_anchor=allow_same_fs_anchor,
+        standing="hold-window briefing",
+    )
     with _staged_release_dir(
         abs_state,
         release_source=release_source,
@@ -12443,6 +12775,8 @@ def render_hold_briefing_for_device(
                 enforce_push_only_consent=False,
                 write_quarantine=False,
             )
+            # E4 re-check under the lock against the config the verified release actually loaded (closes the pre-lock TOCTOU window).
+            _require_standing_grants_allowed(vc.cfg, what="hold-window briefing")
             store = _open_approval_store(
                 abs_state,
                 vc.cfg,
@@ -12523,6 +12857,13 @@ def confirm_hold_display_for_device(
             exit_code=EXIT_USAGE,
         )
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    _gate_device_policy(
+        abs_state,
+        rollback_anchor=rollback_anchor,
+        rollback_anchor_path=rollback_anchor_path,
+        allow_same_fs_anchor=allow_same_fs_anchor,
+        standing="hold-window display confirmation",
+    )
     with _staged_release_dir(
         abs_state,
         release_source=release_source,
@@ -12541,6 +12882,8 @@ def confirm_hold_display_for_device(
                 current_time=verify_time,
                 enforce_push_only_consent=False,
             )
+            # E4 re-check under the lock against the config the verified release actually loaded (closes the pre-lock TOCTOU window).
+            _require_standing_grants_allowed(vc.cfg, what="hold-window display confirmation")
             store = _open_approval_store(
                 abs_state,
                 vc.cfg,
@@ -12636,6 +12979,13 @@ def complete_hold_for_device(
 ) -> dict[str, Any]:
     """Step 9 `hold-complete`: re-verify TUF release, display binding, and hold invariants at locked decision clock (R4 H2 + H4 + M5)."""
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    _gate_device_policy(
+        abs_state,
+        rollback_anchor=rollback_anchor,
+        rollback_anchor_path=rollback_anchor_path,
+        allow_same_fs_anchor=allow_same_fs_anchor,
+        standing="hold-window completion",
+    )
     abs_proj = _resolve_output_abs_path(projection_out, label="projection_out")
     abs_pol = _resolve_output_abs_path(policy_symlink, label="policy_symlink")
     with _staged_release_dir(
@@ -12661,6 +13011,8 @@ def complete_hold_for_device(
                     current_time=verify_time,
                     enforce_push_only_consent=False,
                 )
+                # E4 re-check under the lock against the config the verified release actually loaded (closes the pre-lock TOCTOU window).
+                _require_standing_grants_allowed(vc.cfg, what="hold-window completion")
                 store = _open_approval_store(
                     abs_state,
                     vc.cfg,
@@ -12874,6 +13226,12 @@ def refresh_metadata_for_device(
 ) -> dict[str, Any]:
     """Verified metadata-only TUF refresh / fleet-only release advance under anchored roll-forward transaction (R5 H3 + M6)."""
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    _gate_device_policy(
+        abs_state,
+        rollback_anchor=rollback_anchor,
+        rollback_anchor_path=rollback_anchor_path,
+        allow_same_fs_anchor=allow_same_fs_anchor,
+    )
     abs_proj = _resolve_output_abs_path(projection_out, label="projection_out")
     abs_pol = _resolve_output_abs_path(policy_symlink, label="policy_symlink")
     with _staged_release_dir(
@@ -13091,6 +13449,12 @@ def invalidate_nonces_for_device(
 ) -> dict[str, Any]:
     """Safely prune expired or abandoned outstanding nonces so they can never be used again (R4 M3)."""
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    _gate_device_policy(
+        abs_state,
+        rollback_anchor=rollback_anchor,
+        rollback_anchor_path=rollback_anchor_path,
+        allow_same_fs_anchor=allow_same_fs_anchor,
+    )
     with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
         current_time = now or datetime.datetime.now(datetime.timezone.utc)
         cfg = _load_device_config(abs_state)
@@ -13548,6 +13912,15 @@ def issue_recovery_nonce_for_device(
             exit_code=EXIT_USAGE,
         )
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    _gate_device_policy(
+        abs_state,
+        rollback_anchor=rollback_anchor,
+        rollback_anchor_path=rollback_anchor_path,
+        allow_same_fs_anchor=allow_same_fs_anchor,
+        # `--reestablish-anchor` is the step that recreates a vanished private anchor directory (the independent-volume and
+        # no-simulation checks still apply in full).
+        anchor_dir_may_be_absent=bool(reestablish_anchor),
+    )
     with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
       # R24 H3: Pin the verified issuing `state_dfd` matching the held state lock from verification through pending-token persistence!
       issue_state_dfd, issue_state_st = _open_state_dir_matching_lock(abs_state)
@@ -14026,6 +14399,15 @@ def recover_approval_store(
             exit_code=EXIT_USAGE,
         )
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    _gate_device_policy(
+        abs_state,
+        rollback_anchor=rollback_anchor,
+        rollback_anchor_path=rollback_anchor_path,
+        allow_same_fs_anchor=allow_same_fs_anchor,
+        # `--reestablish-anchor` is the step that recreates a vanished private anchor directory (the independent-volume and
+        # no-simulation checks still apply in full).
+        anchor_dir_may_be_absent=bool(reestablish_anchor),
+    )
     with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
       state_dfd, pinned_state_st = _open_state_dir_matching_lock(abs_state)
       try:
@@ -15667,6 +16049,20 @@ def reconcile_device_actuation(
             exit_code=EXIT_USAGE,
         )
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    gate_cfg_rec = _gate_device_policy(
+        abs_state,
+        rollback_anchor=rollback_anchor,
+        rollback_anchor_path=rollback_anchor_path,
+        allow_same_fs_anchor=allow_same_fs_anchor,
+    )
+    _preflight_no_standing_state_readonly(
+        abs_state,
+        gate_cfg_rec,
+        rollback_anchor=rollback_anchor,
+        rollback_anchor_path=rollback_anchor_path,
+        allow_same_fs_anchor=allow_same_fs_anchor,
+        what="actuation reconciliation",
+    )
     abs_proj_arg = _resolve_output_abs_path(projection_out, label="projection_out")
     abs_pol_arg = _resolve_output_abs_path(policy_symlink, label="policy_symlink")
     with (
@@ -15695,6 +16091,7 @@ def reconcile_device_actuation(
             snap = store.snapshot(allow_voided=False)
         except _AE.EnforcementError as exc:
             raise _map_enforcement_error(exc) from exc
+        _enforce_no_standing_state(cfg, snap, what="actuation reconciliation")
         pa = snap.get("pending_actuation")
         if pa is None:
             return {
@@ -16543,6 +16940,12 @@ def get_device_status(
                             integrity_ok = False
                     except _AE.EnforcementError as exc:
                         raise _map_enforcement_error(exc) from exc
+            standing_problems_status = _standing_grant_state_findings(snap) if cfg.disallow_standing_grants else []
+            if standing_problems_status:
+                # E4: a pinned device must never hold standing state; report it as an integrity failure (never "ok").
+                if overall_status == "ok":
+                    overall_status = "standing_grant_present"
+                integrity_ok = False
             pa = snap.get("pending_actuation")
             active_live, tombstoned_cnt, total_grants = _count_live_grants(snap, now=current_time)
             approval_summary = {
@@ -16560,6 +16963,8 @@ def get_device_status(
                 "pending_holds": len(snap.get("pending_holds", {})),
                 "persisted_rejects": len(snap.get("persisted_rejects", {})),
             }
+            if standing_problems_status:
+                approval_summary["standing_state_problems"] = standing_problems_status
         return {
             "status": overall_status,
             "state_dir": str(abs_state),
@@ -16964,6 +17369,20 @@ def apply_v11_user_state(
 ) -> dict[str, Any]:
     """Re-verify the active committed v11 generation & Step 9 approval parity under `<state_dir>/lock`, then actuate user entries."""
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    gate_cfg_apply = _gate_device_policy(
+        abs_state,
+        rollback_anchor=rollback_anchor,
+        rollback_anchor_path=rollback_anchor_path,
+        allow_same_fs_anchor=allow_same_fs_anchor,
+    )
+    _preflight_no_standing_state_readonly(
+        abs_state,
+        gate_cfg_apply,
+        rollback_anchor=rollback_anchor,
+        rollback_anchor_path=rollback_anchor_path,
+        allow_same_fs_anchor=allow_same_fs_anchor,
+        what="actuation of v11 user state",
+    )
     with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
         cfg = _load_device_config(abs_state)
         hwm_path = abs_state / "hwm.json"
@@ -17005,6 +17424,9 @@ def apply_v11_user_state(
                 "REFUSED: active consented/enrolled device is missing its Step 9 approval store",
                 code="approval_store_lost" if consent_enrolled else "consent_required",
             )
+        _require_n1_consent_provisioned(
+            cfg, approval_present=approval_present, consent_enrolled=consent_enrolled, what="actuating v11 user state"
+        )
         store_apply: Any | None = None
         pending_act_apply: Mapping[str, Any] | None = None
         has_pending_holds = False
@@ -17019,6 +17441,7 @@ def apply_v11_user_state(
                 read_only=True,
             )
             snap_apply = _check_approval_parity(store_apply, goal_doc, current_hwm=hwm, allow_pending=False, read_only=True)
+            _enforce_no_standing_state(cfg, snap_apply, what="actuation of v11 user state")
             if isinstance(snap_apply, Mapping):
                 if isinstance(snap_apply.get("pending_actuation"), Mapping):
                     pending_act_apply = snap_apply["pending_actuation"]
@@ -17086,6 +17509,110 @@ def apply_v11_user_state(
         }
 
 
+def _doctor_halt_status(status: str, findings: Sequence[Mapping[str, Any]]) -> str | None:
+    """Classify a `doctor` report into the 5-value display halt enum, failing closed to `integrity` if the classifier is unavailable."""
+    if status == "ok" and isinstance(findings, list) and not findings:
+        # A clean report needs no classifier (so a legitimate 4-file standalone v9 install, which ships no `v11_device_stage4.py`,
+        # still reports `None`); EVERYTHING else below fails closed.
+        return None
+    try:
+        return _get_v11_stage4().classify_doctor_halt_status(status, findings)
+    except Exception:  # noqa: BLE001  fail closed: an unloadable/broken classifier is itself an integrity failure
+        return "integrity"
+
+
+def _doctor_tuf_freshness_findings(
+    abs_state: Path,
+    gen_name: str,
+    hwm: Any,
+    now: datetime.datetime,
+) -> list[dict[str, Any]]:
+    """Strictly read-only expiry check of the TUF metadata persisted on the device (effective root + active generation `targets.json`).
+
+    Only `root` and `targets` are persisted (the transient `timestamp` / `snapshot` roles are not), so those are the
+    roles `doctor` can age. Expired metadata is `tuf_expired` (`needs-release`); inability to read or parse
+    already-verified metadata is `integrity_error` (`integrity`).
+    """
+    try:
+        eff_root = _load_effective_root_for_hwm(abs_state, hwm)
+        raw_targets = _read_owned_state_file(
+            abs_state, ("gen", gen_name, "targets.json"), max_bytes=_TUF.MAX_METADATA_BYTES, label="active generation targets.json"
+        )
+        # Bind the displayed expiry to the AUTHENTICATED bytes: these must be exactly the targets.json whose digest the
+        # verified high-water mark commits to (a reopened-and-swapped file would otherwise change the shown expiry).
+        if not hmac.compare_digest(_TUF.sha256_hex(raw_targets), hwm.targets_sha256):
+            raise DeviceValidateError(
+                "REFUSED: active generation targets.json digest disagrees with the authenticated high-water mark targets_sha256",
+                code="integrity_error",
+            )
+        tgt_doc = _TUF.parse_canonical_json_bytes(raw_targets, label="active generation targets.json")
+        tgt_signed, _tgt_sigs = _TUF._validate_envelope(tgt_doc, expected_type="targets", label="active generation targets.json")
+        targets_expires = _TUF.parse_utc_timestamp(tgt_signed.get("expires"), label="active generation targets.expires")
+        root_expires = eff_root.expires
+    except (DeviceValidateError, _TUF.TufReleaseError) as exc:
+        return [
+            {
+                "kind": "tuf_freshness_error",
+                "code": "integrity_error",
+                "domain": "device-trust",
+                "path": str(abs_state),
+                "detail": f"cannot read or parse persisted TUF metadata for expiry check: {exc}",
+            }
+        ]
+    out: list[dict[str, Any]] = []
+    for role_name, exp_dt, role_path in (
+        ("root", root_expires, abs_state / "trusted-root.json"),
+        ("targets", targets_expires, abs_state / "gen" / gen_name / "targets.json"),
+    ):
+        if now >= exp_dt:
+            out.append(
+                {
+                    "kind": "tuf_freshness",
+                    "code": "tuf_expired",
+                    "domain": "device-trust",
+                    "path": str(role_path),
+                    "detail": f"TUF {role_name}.json expired at {_TUF.format_utc_timestamp(exp_dt)} (now {_TUF.format_utc_timestamp(now)})",
+                }
+            )
+    return out
+
+
+def _standing_grant_state_findings(snap: Mapping[str, Any]) -> list[str]:
+    """E4: describe any live standing grant or pending hold in an approval-store snapshot (fail closed on odd shapes)."""
+    problems: list[str] = []
+    grants = snap.get("grants")
+    if not isinstance(grants, Mapping):
+        problems.append("approval-store snapshot grants is not a mapping")
+    else:
+        for gid in sorted(str(k) for k in grants):
+            g = grants[gid] if gid in grants else None
+            if not isinstance(g, Mapping) or g.get("tombstoned") is not True:
+                problems.append(f"active standing grant {gid!r}")
+    holds = snap.get("pending_holds")
+    if not isinstance(holds, Mapping):
+        problems.append("approval-store snapshot pending_holds is not a mapping")
+    elif holds:
+        problems.append(f"{len(holds)} pending hold(s)")
+    return problems
+
+
+def _enforce_no_standing_state(cfg: DeviceConfig, snap: Any, *, what: str) -> None:
+    """E4: on a device that pins `disallow_standing_grants`, refuse to proceed while the approval store holds standing state."""
+    if not cfg.disallow_standing_grants:
+        return
+    problems = (
+        _standing_grant_state_findings(snap)
+        if isinstance(snap, Mapping)
+        else ["approval-store snapshot is not a mapping"]
+    )
+    if problems:
+        raise DeviceValidateError(
+            f"REFUSED: device pins disallow_standing_grants but the approval store holds standing state; {what} refused: "
+            + "; ".join(problems),
+            code="standing_grant_present",
+        )
+
+
 def doctor_device_state(
     state_dir: Path,
     *,
@@ -17095,18 +17622,39 @@ def doctor_device_state(
     rollback_anchor: Any | None = None,
     rollback_anchor_path: Path | None = None,
     allow_same_fs_anchor: bool = False,
+    now: datetime.datetime | None = None,
 ) -> dict[str, Any]:
-    """Strictly read-only v11 `doctor` audit (zero mutation; returns `status: 'ok' | 'findings'`, exit `0` / `1`)."""
+    """Strictly read-only v11 `doctor` audit (zero mutation; returns `status: 'ok' | 'findings'`, exit `0` / `1`).
+
+    Every report carries `halt_status`: `None` when `status == "ok"`, otherwise exactly one of
+    `self-clearing | needs-reconverge | needs-owner | needs-release | integrity` (fail closed to `integrity`).
+    `now` (default: current UTC) is the clock for the persisted-TUF-metadata expiry check.
+    """
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
     with _acquire_state_lock_readonly(abs_state) as locked:
         if not locked:
+            busy_findings = [
+                {"code": "state_busy", "domain": "device-trust", "path": str(abs_state), "detail": "state lock held"}
+            ]
+            # A concurrent holder must not mask a missing/stale independent anchor volume: run the read-only N1 config +
+            # anchor preflight (no lock, no write) before reporting the mild `busy`/`self-clearing` state.
+            try:
+                _gate_device_policy(
+                    abs_state,
+                    rollback_anchor=rollback_anchor,
+                    rollback_anchor_path=rollback_anchor_path,
+                    allow_same_fs_anchor=allow_same_fs_anchor,
+                )
+            except DeviceValidateError as exc:
+                busy_findings.append(
+                    {"kind": "consent_witness_error", "code": exc.code, "path": str(abs_state), "detail": str(exc)}
+                )
             return {
                 "status": "busy",
+                "halt_status": _doctor_halt_status("busy", busy_findings),
                 "state_dir": str(abs_state),
-                "finding_count": 1,
-                "findings": [
-                    {"code": "state_busy", "domain": "device-trust", "path": str(abs_state), "detail": "state lock held"}
-                ],
+                "finding_count": len(busy_findings),
+                "findings": busy_findings,
             }
         cfg = _load_device_config(abs_state)
         hwm_path = abs_state / "hwm.json"
@@ -17122,34 +17670,36 @@ def doctor_device_state(
             raise DeviceValidateError("REFUSED: doctor requires an active committed generation", code="no_active_generation")
         gen_name, meta, goal_doc, _goal_bytes, _proj_bytes = current
         sv = int(goal_doc.get("schema_version", 0))
-        if sv < 11:
-            return {
-                "status": "ok",
-                "state_dir": str(abs_state),
-                "host_id": cfg.host_id,
-                "generation": gen_name,
-                "schema_version": sv,
-                "finding_count": 0,
-                "findings": [],
-            }
+        freshness_findings = _doctor_tuf_freshness_findings(abs_state, gen_name, hwm, _sample_utc(now))
         eff_gens = Path(cfg.generations_root) if cfg.generations_root is not None else None
         eff_pw_doc = pw_dir_resolver if pw_dir_resolver is not None else _default_pw_dir_resolver
         extra_dirs_doc = _state_dir_extra_paths(abs_state, cfg)
-        tombstone_ctx = _read_v11_tombstone_context_locked(
-            abs_state,
-            gen_name=gen_name,
-            goal_doc=goal_doc,
-            expected_goal_sha256=meta.goal_sha256,
-            expected_ctx_sha256=meta.v11_tombstone_context_sha256,
-            pw_dir_resolver=eff_pw_doc,
-            extra_state_dirs=extra_dirs_doc,
-            required=True,
-        )
-        assert tombstone_ctx is not None
+        tombstone_ctx: Any | None = None
+        if sv >= 11:
+            tombstone_ctx = _read_v11_tombstone_context_locked(
+                abs_state,
+                gen_name=gen_name,
+                goal_doc=goal_doc,
+                expected_goal_sha256=meta.goal_sha256,
+                expected_ctx_sha256=meta.v11_tombstone_context_sha256,
+                pw_dir_resolver=eff_pw_doc,
+                extra_state_dirs=extra_dirs_doc,
+                required=True,
+            )
+            assert tombstone_ctx is not None
         # R5 M2: Run the exact same read-only enrollment, consent, parity, & witness checks as `apply_v11_user_state`;
         # NEVER swallow store/witness unavailability — surface any failure as a finding (so doctor exits 1)!
         consent_findings: list[dict[str, Any]] = []
         try:
+            # Same read-only N1 gate every protected entrypoint (and the `busy` branch above) runs: a vanished private anchor
+            # directory, a same-domain/simulated anchor or a missing pin must surface here too, not only under a held lock.
+            _gate_device_policy(
+                abs_state,
+                cfg=cfg,
+                rollback_anchor=rollback_anchor,
+                rollback_anchor_path=rollback_anchor_path,
+                allow_same_fs_anchor=allow_same_fs_anchor,
+            )
             witness_state_doc = _inspect_independent_witness_state(
                 abs_state,
                 cfg,
@@ -17171,6 +17721,10 @@ def doctor_device_state(
                     "REFUSED: active consented/enrolled device is missing its Step 9 approval store",
                     code="approval_store_lost" if consent_enrolled_doc else "consent_required",
                 )
+            # N1: parity with `apply-user` / `run`: an N1-pinned device needs a provisioned AND enrolled approval store.
+            _require_n1_consent_provisioned(
+                cfg, approval_present=approval_present_doc, consent_enrolled=consent_enrolled_doc, what="device state"
+            )
             if approval_present_doc:
                 store_doc = _open_approval_store(
                     abs_state,
@@ -17181,8 +17735,19 @@ def doctor_device_state(
                     allow_same_fs_anchor=allow_same_fs_anchor,
                     read_only=True,
                 )
-                _check_approval_parity(store_doc, goal_doc, current_hwm=hwm, allow_pending=False, read_only=True)
-                _verify_v11_tombstone_context_against_anchor(store_doc, meta=meta, tombstone_ctx=tombstone_ctx)
+                snap_doc = _check_approval_parity(store_doc, goal_doc, current_hwm=hwm, allow_pending=False, read_only=True)
+                if tombstone_ctx is not None:
+                    _verify_v11_tombstone_context_against_anchor(store_doc, meta=meta, tombstone_ctx=tombstone_ctx)
+                if cfg.disallow_standing_grants:
+                    # E4: a device that pins `disallow_standing_grants` must NEVER hold a live standing grant or pending hold;
+                    # finding one means the store was tampered with or populated out of band.
+                    standing_problems = _standing_grant_state_findings(snap_doc)
+                    if standing_problems:
+                        raise DeviceValidateError(
+                            "REFUSED: device pins disallow_standing_grants but the approval store holds standing state: "
+                            + "; ".join(standing_problems),
+                            code="standing_grant_present",
+                        )
         except DeviceValidateError as exc:
             consent_findings.append(
                 {
@@ -17192,6 +17757,21 @@ def doctor_device_state(
                     "detail": str(exc),
                 }
             )
+        if sv < 11:
+            # Pre-v11 generations have no v11 user-scope state: skip ONLY the tombstone-context anchor check and `run_v11_doctor`.
+            # The `N1` anchor/witness and `E4`/parity approval-store checks above ran for every schema version.
+            legacy_findings = [*consent_findings, *freshness_findings]
+            legacy_status = "findings" if legacy_findings else "ok"
+            return {
+                "status": legacy_status,
+                "halt_status": _doctor_halt_status(legacy_status, legacy_findings),
+                "state_dir": str(abs_state),
+                "host_id": cfg.host_id,
+                "generation": gen_name,
+                "schema_version": sv,
+                "finding_count": len(legacy_findings),
+                "findings": legacy_findings,
+            }
         v11s4 = _get_v11_stage4()
         try:
             rep = v11s4.run_v11_doctor(
@@ -17206,12 +17786,38 @@ def doctor_device_state(
             )
         except Exception as exc:
             raise _map_v11_stage4_error(exc) from exc
-        merged_findings = [*consent_findings, *list(rep.get("findings") or [])]
+        # Validate the stage-4 result BEFORE merging: never coerce a missing/`None`/non-list `findings` to "no findings" or
+        # discard an unknown inner status; a malformed or self-contradictory stage result is an integrity finding.
+        rep_status_inner = rep.get("status")
+        rep_findings_inner = rep.get("findings")
+        stage_findings: list[Any]
+        if (
+            rep_status_inner not in ("ok", "findings", "busy")
+            or not isinstance(rep_findings_inner, list)
+            or (rep_status_inner == "ok") != (not rep_findings_inner)
+        ):
+            stage_findings = [
+                {
+                    "kind": "doctor_stage_result_invalid",
+                    "code": "integrity_error",
+                    "domain": "device-trust",
+                    "path": str(abs_state),
+                    "detail": (
+                        "stage-4 doctor returned an inconclusive or self-contradictory result "
+                        f"(status={rep_status_inner!r}, findings type={type(rep_findings_inner).__name__}); failing closed"
+                    ),
+                }
+            ]
+        else:
+            stage_findings = list(rep_findings_inner)
+        merged_findings = [*consent_findings, *freshness_findings, *stage_findings]
+        merged_status = "findings" if merged_findings else "ok"
         merged_rep = {
             **rep,
             "findings": merged_findings,
             "finding_count": len(merged_findings),
-            "status": "findings" if merged_findings else "ok",
+            "status": merged_status,
+            "halt_status": _doctor_halt_status(merged_status, merged_findings),
         }
         return {
             "state_dir": str(abs_state),
@@ -20935,6 +21541,20 @@ def run_converge(
         raise DeviceValidateError("REFUSED: --timeout must be > 0", code="usage_error", exit_code=EXIT_USAGE)
 
     abs_state = _resolve_state_dir(state_dir, must_exist=True)
+    gate_cfg_run = _gate_device_policy(
+        abs_state,
+        rollback_anchor=rollback_anchor,
+        rollback_anchor_path=rollback_anchor_path,
+        allow_same_fs_anchor=allow_same_fs_anchor,
+    )
+    _preflight_no_standing_state_readonly(
+        abs_state,
+        gate_cfg_run,
+        rollback_anchor=rollback_anchor,
+        rollback_anchor_path=rollback_anchor_path,
+        allow_same_fs_anchor=allow_same_fs_anchor,
+        what="running cf-agent",
+    )
     abs_proj = _resolve_output_abs_path(projection_out, label="projection_out")
     assert abs_proj is not None
     abs_pol = _resolve_output_abs_path(policy_symlink, label="policy_symlink")
@@ -21118,6 +21738,9 @@ def run_converge(
                     "REFUSED: consented active generation requires a valid Step 9 approval store before running cf-agent",
                     code="consent_required",
                 )
+            _require_n1_consent_provisioned(
+                cfg, approval_present=approval_present, consent_enrolled=consent_enrolled, what="running cf-agent"
+            )
             store_for_launch: Any | None = None
             if approval_present or consent_enrolled:
                 try:
@@ -22071,6 +22694,7 @@ def run_converge(
                                         code="anchor_authority_mismatch",
                                     )
                             snap_launch = store_for_launch.load_verified_unlocked(allow_voided=False)
+                            _enforce_no_standing_state(cfg, snap_launch, what="running cf-agent")
                             if snap_launch.get("pending_actuation") is not None:
                                 raise DeviceValidateError(
                                     "REFUSED: unreconciled pending_actuation exists; run `tendcf-validate reconcile` first",
@@ -22691,6 +23315,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Optional traversable 0755 root strictly outside private 0700 state-dir for cross-user v11 generation trees",
     )
+    p_init.add_argument(
+        "--disallow-simulated-anchor",
+        action="store_true",
+        help="N1: pin this device to production anchors only (ignore TENDCF_ALLOW_SIMULATED_ANCHOR; refuse same-filesystem anchors)",
+    )
+    p_init.add_argument(
+        "--disallow-standing-grants",
+        action="store_true",
+        help="E4: pin this device to per-change owner consent only (refuse every standing-grant and hold path)",
+    )
+    p_init.add_argument(
+        "--require-briefing-sha256",
+        action="store_true",
+        help="N2: pin this device to require briefing_sha256 on every v11 per-change accept (including ordinary)",
+    )
     p_init.add_argument("--now", default=None)
 
     p_cfg = sub.add_parser(
@@ -22765,6 +23404,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             p.add_argument("--max-schema-version", type=int, default=None)
             p.add_argument("--expected-supervisor", choices=sorted(ALLOWED_SUPERVISORS), default=None)
             p.add_argument("--bootstrap-owner-key", action="append", default=[], help="Repeatable first-adoption owner key")
+            p.add_argument("--disallow-simulated-anchor", action="store_true", help="Bootstrap preview of an N1-pinned device")
+            p.add_argument("--disallow-standing-grants", action="store_true", help="Bootstrap preview of an E4-pinned device")
+            p.add_argument("--require-briefing-sha256", action="store_true", help="Bootstrap preview of an N2-pinned device")
         if cname == "accept":
             p.add_argument("--record", type=Path, required=True, help="Signed approval record JSON file")
             p.add_argument("--display-confirmed", action="store_true")
@@ -22925,6 +23567,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     p_doctor.add_argument("--state-dir", type=Path, required=True)
     p_doctor.add_argument("--rollback-anchor", type=Path, default=None)
+    p_doctor.add_argument("--now", default=None)
+
+    class _DoctorUsageError(Exception):
+        """Raised instead of argparse's plain-text `exit(2)` so `doctor` parse errors keep the structured JSON contract."""
+
+    def _doctor_parse_error(message: str) -> Any:
+        raise _DoctorUsageError(message)
+
+    p_doctor.error = _doctor_parse_error  # type: ignore[method-assign]
+    _raw_cli_args = list(argv) if argv is not None else sys.argv[1:]
+    _plain_parser_error = parser.error
+
+    def _top_level_parse_error(message: str) -> Any:
+        # `unrecognized arguments` is raised by the TOP-LEVEL parser, so route it for `doctor` too.
+        if _raw_cli_args[:1] == ["doctor"]:
+            raise _DoctorUsageError(message)
+        return _plain_parser_error(message)
+
+    parser.error = _top_level_parse_error  # type: ignore[method-assign]
 
     p_apply_user = sub.add_parser(
         "apply-user",
@@ -22946,7 +23607,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_push.add_argument("--timeout", type=float, default=120.0)
     p_push.add_argument("transport", nargs=argparse.REMAINDER)
 
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    try:
+        args = parser.parse_args(list(argv) if argv is not None else None)
+    except _DoctorUsageError as usage_exc:
+        # `doctor` argument errors (missing --state-dir, unknown flag, ...) are a structured `cli_refusal`, never plain argparse text.
+        print(
+            json.dumps(
+                {
+                    "status": "refused",
+                    "code": "usage_error",
+                    "error": f"REFUSED: invalid doctor arguments: {usage_exc}",
+                    "halt_status": "integrity",
+                },
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
     try:
         if args.cmd == "init":
             root_bytes = _read_cli_input_file_nonblocking(
@@ -22963,6 +23640,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 rollback_anchor_path=args.rollback_anchor,
                 generations_root=args.generations_root,
                 now=_parse_cli_now(args.now),
+                disallow_simulated_anchor=bool(args.disallow_simulated_anchor),
+                disallow_standing_grants=bool(args.disallow_standing_grants),
+                require_briefing_sha256=bool(args.require_briefing_sha256),
             )
             print(json.dumps(rep, sort_keys=True))
             return EXIT_OK
@@ -23028,6 +23708,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     expected_supervisor=args.expected_supervisor,
                     bootstrap_owner_keys=args.bootstrap_owner_key,
                     generations_root=args.generations_root,
+                    disallow_simulated_anchor=bool(args.disallow_simulated_anchor),
+                    disallow_standing_grants=bool(args.disallow_standing_grants),
+                    require_briefing_sha256=bool(args.require_briefing_sha256),
                 )
             elif args.cmd == "propose":
                 rep = propose_release(
@@ -23253,7 +23936,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return EXIT_OK if rep.get("status") in ("ok", "busy") else EXIT_REFUSED
 
         if args.cmd == "doctor":
-            rep = doctor_device_state(args.state_dir, rollback_anchor_path=args.rollback_anchor)
+            rep = doctor_device_state(
+                args.state_dir, rollback_anchor_path=args.rollback_anchor, now=_parse_cli_now(args.now)
+            )
             print(json.dumps(rep, sort_keys=True))
             return EXIT_OK if rep.get("status") == "ok" else EXIT_REFUSED
 
@@ -23302,6 +23987,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise DeviceValidateError(f"REFUSED: unknown subcommand {args.cmd!r}", code="usage_error", exit_code=EXIT_USAGE)
     except DeviceValidateError as exc:
         err_doc: dict[str, Any] = {"status": "refused", "code": exc.code, "error": str(exc)}
+        if getattr(args, "cmd", None) == "doctor":
+            # A top-level `doctor` refusal still carries the 5-value display halt enum (never absent, never a passing value).
+            err_doc["halt_status"] = _doctor_halt_status("findings", [{"code": exc.code}])
         if exc.details:
             # R41 M1: At the CLI boundary the process exits immediately, so report post-exit owner as
             # `adopting_supervisor` while preserving `reaper_assigned` (in-process admission result)!
@@ -23312,13 +24000,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(err_doc, sort_keys=True), file=sys.stderr)
         return exc.exit_code
     except Exception as exc:  # noqa: BLE001  CLI boundary: convert unexpected failures to a structured refusal.
-        print(
-            json.dumps(
-                {"status": "refused", "code": "internal_error", "error": f"REFUSED: unexpected error: {exc}"},
-                sort_keys=True,
-            ),
-            file=sys.stderr,
-        )
+        internal_doc: dict[str, Any] = {
+            "status": "refused",
+            "code": "internal_error",
+            "error": f"REFUSED: unexpected error: {exc}",
+        }
+        if getattr(args, "cmd", None) == "doctor":
+            internal_doc["halt_status"] = "integrity"
+        print(json.dumps(internal_doc, sort_keys=True), file=sys.stderr)
         return EXIT_REFUSED
 
 
