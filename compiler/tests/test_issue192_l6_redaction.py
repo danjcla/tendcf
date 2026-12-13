@@ -7,10 +7,13 @@ raised message, stdout or stderr.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -28,6 +31,40 @@ from tendcf.sitemodel import (
     opaque_schema_finding,
     validate_site_model,
 )
+
+
+@pytest.fixture(autouse=True)
+def _user_owned_stub_evaluator_double(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    """Linux runs the REAL kernel-sealed memfd path for the user-owned temp stub evaluators below.
+
+    Where sealing is unavailable (macOS) Job A refuses a current-user-owned executable by design
+    (`untrusted_owner`; asserted strictly in `test_issue206_job_a_eligibility.py`). These tests cover
+    schema, L6 and compiler behaviour, not that policy, so there a double lets exactly that one refusal
+    through to a path-based identity. Set `TENDCF_TEST_SIMULATE_NO_MEMFD=1` to exercise this branch on Linux.
+    """
+    if getattr(request.function, "_strict_executable_policy", False):
+        return
+    from tendcf import release_job_a as rja  # noqa: PLC0415
+
+    if os.environ.get("TENDCF_TEST_SIMULATE_NO_MEMFD"):
+        monkeypatch.setattr(rja, "_memfd_exec_supported", lambda: False)
+    elif rja._memfd_exec_supported():
+        return
+    real = rja._authenticate_nix_executable
+
+    def double(path: Any, expected_sha256: str | None, *, keep_fd: bool = False) -> Any:
+        try:
+            return real(path, expected_sha256, keep_fd=keep_fd)
+        except rja.ReleaseJobAError as exc:
+            if str(exc) != "REFUSED: nix_executable_invalid (untrusted_owner)":
+                raise
+        resolved = os.path.realpath(path)
+        digest = "sha256:" + hashlib.sha256(Path(resolved).read_bytes()).hexdigest()
+        if expected_sha256 is not None and digest != expected_sha256:
+            raise rja.ReleaseJobAError("REFUSED: nix_executable_digest_mismatch")
+        return rja.NixExecutableIdentity(sha256=digest, real_path=resolved, fd=-1)
+
+    monkeypatch.setattr(rja, "_authenticate_nix_executable", double)
 
 SENTINEL = "SECRET_TOKEN_192_NEVER_LEAK"
 COMPILER = Path(__file__).resolve().parent.parent
@@ -149,7 +186,7 @@ def test_yaml_job_a_schema_refusal_is_opaque(tmp_path: Path) -> None:
 def _stub_nix(tmp_path: Path, model: object) -> Path:
     stub = tmp_path / "nix-instantiate"
     stub.write_text(f"#!{sys.executable}\nprint({json.dumps(model)!r})\n", encoding="utf-8")
-    stub.chmod(0o700)
+    stub.chmod(0o500)
     return stub
 
 
@@ -315,7 +352,7 @@ def test_job_a_compile_stage_refusal_is_typed_and_opaque(
     monkeypatch.setattr(release_job_a, "compile_host", boom)
     with pytest.raises(ReleaseJobAError) as err:
         compile_fleet_job_a(**_job_a_kwargs(site, tmp_path / "out"))
-    assert str(err.value) == f"REFUSED: job_a_compile_failed ({reason}) host=mac"
+    assert str(err.value) == f"REFUSED: job_a_compile_failed ({reason}) target_index=0"
     assert err.value.__cause__ is None
     assert SENTINEL not in str(err.value)
     assert "private-host-name" not in str(err.value)
@@ -331,14 +368,14 @@ def test_job_a_compile_stage_refusal_is_typed_and_opaque(
     captured = capsys.readouterr()
     assert rc == 1
     assert captured.out == ""
-    assert captured.err == f"REFUSED: job_a_compile_failed ({reason}) host=mac\n"
+    assert captured.err == f"REFUSED: job_a_compile_failed ({reason}) target_index=0\n"
 
 
 def test_job_a_device_trust_decode_failure_is_opaque(tmp_path: Path) -> None:
     site = _valid_yaml_site(tmp_path, trust_bytes=b"\xff\xfe" + SENTINEL.encode())
     with pytest.raises(ReleaseJobAError) as err:
         compile_fleet_job_a(**_job_a_kwargs(site, tmp_path / "out"))
-    assert str(err.value) == "REFUSED: device_trust_invalid (host=mac)"
+    assert str(err.value) == "REFUSED: device_trust_invalid target_index=0"
     assert SENTINEL not in str(err.value)
     assert err.value.__cause__ is None
 
@@ -347,7 +384,7 @@ def test_job_a_device_trust_json_error_is_opaque(tmp_path: Path) -> None:
     site = _valid_yaml_site(tmp_path, trust_bytes=f"{{{SENTINEL}: nope".encode())
     with pytest.raises(ReleaseJobAError) as err:
         compile_fleet_job_a(**_job_a_kwargs(site, tmp_path / "out"))
-    assert str(err.value) == "REFUSED: device_trust_invalid (host=mac)"
+    assert str(err.value) == "REFUSED: device_trust_invalid target_index=0"
 
 
 def test_job_a_device_trust_read_failures_are_opaque(tmp_path: Path) -> None:
@@ -366,7 +403,7 @@ def test_job_a_device_trust_read_failures_are_opaque(tmp_path: Path) -> None:
             trust.mkdir()
         with pytest.raises(ReleaseJobAError) as err:
             compile_fleet_job_a(**_job_a_kwargs(site, work / "out"))
-        assert str(err.value) == "REFUSED: device_trust_invalid (host=mac)", variant
+        assert str(err.value) == "REFUSED: device_trust_invalid target_index=0", variant
         assert err.value.__cause__ is None
         assert "private-host-name" not in str(err.value)
 

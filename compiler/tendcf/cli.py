@@ -65,7 +65,7 @@ from .input_cache import (
 from .lock_cli import register_lock_subparser
 from .attest_cli import register_attest_subparser
 from .darwin_target_cli import register_darwin_target_subparser
-from .release_job_a import register_release_job_a_subparser, register_release_subparser
+from .release_job_a import OpaqueArgumentParser, register_release_job_a_subparser, register_release_subparser
 from .recipe_cli import (
     add_step6d_verifier_args,
     build_step6d_verifiers,
@@ -1721,8 +1721,10 @@ def cmd_import(args: argparse.Namespace) -> int:
     return 0
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="tendcf", description=__doc__.splitlines()[0])
+def build_parser(*, opaque: bool = False) -> argparse.ArgumentParser:
+    # `opaque` (Job A invocations only): argument errors print a fixed code, never the offending argument (L6).
+    parser_class = OpaqueArgumentParser if opaque else argparse.ArgumentParser
+    parser = parser_class(prog="tendcf", description=__doc__.splitlines()[0])
     parser.add_argument("--version", action="version", version=f"tendcf {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -1936,8 +1938,16 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _is_job_a_invocation(argv: list[str]) -> bool:
+    # Anywhere in argv, not only first: a misplaced unknown option BEFORE the command (`--<private> release-job-a`)
+    # is otherwise reported by the ordinary root parser, which echoes it. A stray `release` value for another
+    # command merely makes that command's usage errors opaque too, which is harmless.
+    return "release-job-a" in argv or "release" in argv
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    raw = list(sys.argv[1:] if argv is None else argv)
+    args = build_parser(opaque=_is_job_a_invocation(raw)).parse_args(raw)
     return args.func(args)
 
 
