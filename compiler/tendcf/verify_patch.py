@@ -30,6 +30,12 @@ checked against the caller's pre-authoring digest, copied into a private
 staging directory, and executed from verified bytes (no external bytecode, no
 `sys.path` change, no content-blind caches).
 
+Release handoff (issue #205): `verify_patch()` is only a gate when the proposer cannot choose its inputs or
+its retry counter.  `run_trusted_verify_patch()` is the trusted caller's entry point: it takes every input from a
+`TrustedVerifyPatchCustody`, takes the attempt number from a durable `VerifyAttemptLedger` (never from the caller),
+and signs a receipt that `tools/release_pipeline.py` verifies before Job B' / Job B will sign a synthesized or
+repaired release.
+
 Output discipline (`L6`): a serialized `VerifyPatchResult` carries only closed
 public enums (gate names, error codes, resource kinds), SHA-256 digests and
 `opaque:<sha256[:16]>` tokens for every untrusted identifier.  Raw subprocess
@@ -41,7 +47,10 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import datetime
 import enum
+import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -88,10 +97,19 @@ __all__ = [
     "GateResult",
     "MAX_RETRIES",
     "OracleRunResult",
+    "RECEIPT_KIND",
     "TargetDefectSpec",
+    "TrustedVerifyOutcome",
+    "TrustedVerifyPatchCustody",
     "TypedDiagnostic",
+    "VerifyAttemptLedger",
+    "VerifyLedgerClaimMismatch",
+    "VerifyLedgerError",
     "Verdict",
     "VerifyPatchResult",
+    "oracle_fingerprint",
+    "register_oracle",
+    "run_trusted_verify_patch",
     "verify_patch",
 ]
 
@@ -331,6 +349,9 @@ class VerifyPatchResult:
     gates: tuple[GateResult, ...]
     digests: Mapping[str, Any] = field(default_factory=dict)
     attempt: int = 0
+    # target_slug -> Ed25519 host key of every compiled candidate host (not serialized; the trusted
+    # release handoff signs it so a receipt names each host's identity, not just a digest).
+    candidate_host_keys: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         for value in self._flat_digests():
@@ -1797,7 +1818,8 @@ def verify_patch(
     target: TargetDefectSpec,
     oracle: OracleFn,
     approved_coordinates: Iterable[ApprovedCoordinate],
-    approved_baseline_goal_sha256: Mapping[str, str],
+    approved_baseline_goal_sha256: Mapping[str, str] | None = None,
+    approved_baseline_goals: Mapping[str, Mapping[str, str]] | None = None,
     approved_coverage_changes: Iterable[ApprovedDomainCoverage] = (),
     approved_source_changes: Iterable[str] = (),
     approved_baseline_head_tree: str | None = None,
@@ -1820,7 +1842,10 @@ def verify_patch(
     snapshot; without it nothing is checked and the verdict is `INCONCLUSIVE`.  Likewise
     `approved_baseline_head_tree` is the previously approved release's source-tree commitment (its
     git tree id): the staged base must equal it, or its source/identity comparison means nothing.
-    `VERIFIED` needs both `job_a_manifest_path` and `job_b_handoff_manifest_sha256`.  `attempt` is the caller's
+    `approved_baseline_goals` is the canonical, slug-keyed alternative to `approved_baseline_goal_sha256`
+    (`{target_slug: {"host_key": ..., "sha256": ...}}`, exactly what the authenticated previous release
+    yields): every compiled host must match its slug's digest AND Ed25519 host key, and the sets of slugs must
+    be equal.  `VERIFIED` needs both `job_a_manifest_path` and `job_b_handoff_manifest_sha256`.  `attempt` is the caller's
     retry counter (0 = first try); more than `MAX_RETRIES` retries is `FAILED` before any work.
 
     Home-path classification follows Gate 5: `pw_dir_resolvers` maps a host to its authenticated
@@ -1856,7 +1881,8 @@ def verify_patch(
                 approved_coverage=tuple(approved_coverage_changes),
                 approved_sources=frozenset(approved_source_changes),
                 approved_baseline_head_tree=approved_baseline_head_tree,
-                approved_baseline_goal_sha256=approved_baseline_goal_sha256,
+                approved_baseline_goal_sha256=approved_baseline_goal_sha256 if approved_baseline_goal_sha256 is not None else {},
+                approved_baseline_goals=approved_baseline_goals,
                 job_a_manifest_path=job_a_manifest_path,
                 job_b_handoff_manifest_sha256=job_b_handoff_manifest_sha256,
                 expected_head_commit=expected_head_commit,
@@ -1902,6 +1928,7 @@ def _verify(
     approved_sources: frozenset[str],
     approved_baseline_head_tree: str | None,
     approved_baseline_goal_sha256: Mapping[str, str],
+    approved_baseline_goals: Mapping[str, Mapping[str, str]] | None,
     job_a_manifest_path: Path | None,
     job_b_handoff_manifest_sha256: str | None,
     expected_head_commit: str | None,
@@ -1936,6 +1963,8 @@ def _verify(
     base, cand = base_site.hosts, cand_site.hosts
     digests["baseline_goal_sha256"] = {n: c.sha256 for n, c in base.items()}
     digests["candidate_goal_sha256"] = {n: c.sha256 for n, c in cand.items()}
+    digests["baseline_goal_sha256_by_slug"] = {c.slug: c.sha256 for c in base.values()}
+    digests["candidate_goal_sha256_by_slug"] = {c.slug: c.sha256 for c in cand.values()}
     v1_bad = _positive_coverage(base) + _positive_coverage(cand) + _skipped_service_gaps(base, cand)
     if not base or not cand:
         v1_bad.append(TypedDiagnostic(gate="V1", code="E_V1_EMPTY_COVERAGE"))
@@ -1997,6 +2026,20 @@ def _verify(
     v4_inc: list[TypedDiagnostic] = []
     for name in sorted(set(base) ^ set(cand)):
         v4_fail.append(TypedDiagnostic(gate="V4", code="E_V4_DIFF_OUT_OF_SCOPE", host=name))
+    if approved_baseline_goals is not None:
+        # canonical slug-keyed approval: translate to the compiled host names, checking host keys too
+        by_slug = {c.slug: n for n, c in base.items()}
+        approved_baseline_goal_sha256 = {}
+        for slug in sorted(set(approved_baseline_goals) ^ set(by_slug)):
+            v4_fail.append(TypedDiagnostic(gate="V4", code="E_V4_BASELINE_DIGEST_MISMATCH", host=slug))
+        for slug, name in sorted(by_slug.items()):
+            ident = approved_baseline_goals.get(slug)
+            if not isinstance(ident, Mapping):
+                continue  # reported above as a membership mismatch
+            if ident.get("host_key") != base[name].key or not isinstance(ident.get("sha256"), str):
+                v4_fail.append(TypedDiagnostic(gate="V4", code="E_V4_BASELINE_DIGEST_MISMATCH", host=name))
+                continue
+            approved_baseline_goal_sha256[name] = ident["sha256"]
     for name in sorted(set(approved_baseline_goal_sha256) ^ set(base)):  # exact approved host membership
         v4_fail.append(TypedDiagnostic(gate="V4", code="E_V4_BASELINE_DIGEST_MISMATCH", host=name))
     for name, bch in sorted(base.items()):
@@ -2086,4 +2129,747 @@ def _verify(
             }
         )
     )
-    return VerifyPatchResult(_overall(gates), tuple(gates), digests, attempt)
+    return VerifyPatchResult(
+        _overall(gates), tuple(gates), digests, attempt, {c.slug: c.key for c in cand.values()}
+    )
+
+
+# --------------------------------------------------------------------------- trusted release handoff
+#
+# `verify_patch()` is a library: its verdict is only meaningful when the *proposer* cannot choose its
+# inputs or its retry counter.  The pieces below give the trusted caller (the Job B' / Job B host, which
+# is the only holder of the baseline snapshot, oracle, approved coordinates, expected handoff digest and
+# attempt ledger) a single entry point that (a) takes the retry counter from a durable ledger it owns,
+# (b) runs `V1`-`V4`, and (c) signs a receipt that `tools/release_pipeline.py` (stdlib-only, so it cannot
+# import this module) verifies before it will sign a synthesized or repaired release.
+
+RECEIPT_KIND = "verify-patch-receipt"
+LEDGER_KIND = "verify-patch-attempt-ledger"
+RECEIPT_SCHEMA_VERSION = 1
+DEFAULT_RECEIPT_TTL_SECONDS = 3600
+MAX_RECEIPT_TTL_SECONDS = 24 * 3600
+MAX_LEDGER_BYTES = 1024 * 1024
+_CHAIN_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
+_KEYID_RE = re.compile(r"^ed25519:[0-9a-f]{64}\Z")
+_ED_P = 2**255 - 19
+_ED_D = (-121665 * pow(121666, _ED_P - 2, _ED_P)) % _ED_P
+_ED_SQRT_M1 = pow(2, (_ED_P - 1) // 4, _ED_P)
+_ED_NEUTRAL = (0, 1, 1, 0)
+
+
+def _ed_recover_x(y: int, sign: int) -> int | None:
+    """RFC 8032 section 5.1.3 strict canonical x recovery (mirrors tools/approval_enforce.py)."""
+    if y < 0 or y >= _ED_P:
+        return None
+    u = (y * y - 1) % _ED_P
+    v = (_ED_D * y * y + 1) % _ED_P
+    v3 = pow(v, 3, _ED_P)
+    v7 = (v3 * v3 % _ED_P) * v % _ED_P
+    x = (u * v3 % _ED_P) * pow((u * v7) % _ED_P, (_ED_P - 5) // 8, _ED_P) % _ED_P
+    vx2 = (v * x * x) % _ED_P
+    if vx2 == (-u) % _ED_P and vx2 != u:
+        x = (x * _ED_SQRT_M1) % _ED_P
+    elif vx2 != u:
+        return None
+    if x == 0 and sign == 1:
+        return None
+    if (x & 1) != sign:
+        x = _ED_P - x
+    return x
+
+
+def _ed_add(p1: tuple[int, int, int, int], p2: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = ((y1 - x1) * (y2 - x2)) % _ED_P
+    b = ((y1 + x1) * (y2 + x2)) % _ED_P
+    c = (2 * t1 * t2 * _ED_D) % _ED_P
+    d = (2 * z1 * z2) % _ED_P
+    e, f, g, h = (b - a) % _ED_P, (d - c) % _ED_P, (d + c) % _ED_P, (b + a) % _ED_P
+    return ((e * f) % _ED_P, (g * h) % _ED_P, (f * g) % _ED_P, (e * h) % _ED_P)
+
+
+def is_strict_ed25519_keyid(keyid: Any) -> bool:
+    """Same acceptance as `tools/tuf_release.parse_ed25519_keyid`: canonical lowercase hex, a valid canonical
+    curve point, and not a small-order point (the pipeline refuses anything else at Job B')."""
+    if not isinstance(keyid, str) or not _KEYID_RE.match(keyid):
+        return False
+    val = int.from_bytes(bytes.fromhex(keyid[len("ed25519:") :]), "little")
+    y = val & ((1 << 255) - 1)
+    x = _ed_recover_x(y, val >> 255)
+    if x is None:
+        return False
+    point = (x, y, 1, (x * y) % _ED_P)
+    acc = point
+    for _ in range(3):  # [8]A == neutral  <=>  small order
+        acc = _ed_add(acc, acc)
+    return not ((acc[0] * _ED_NEUTRAL[2] - _ED_NEUTRAL[0] * acc[2]) % _ED_P == 0 and (acc[1] * _ED_NEUTRAL[2] - _ED_NEUTRAL[1] * acc[2]) % _ED_P == 0)
+_TS_FMT = "%Y-%m-%dT%H:%M:%SZ"
+_LEDGER_TOP_KEYS = frozenset({"schema_version", "ledger_kind", "chains"})
+_LEDGER_CHAIN_KEYS = frozenset({"attempts_started", "receipts"})
+
+
+class VerifyLedgerError(Exception):
+    """The durable attempt ledger is missing, unsafe, full or malformed (always fail closed)."""
+
+
+class VerifyLedgerClaimMismatch(VerifyLedgerError):
+    """A caller claimed an attempt number different from the ledger's own count."""
+
+
+def _canonical_sha(doc: Any) -> str:
+    return _sha(rfc8785.dumps(doc))
+
+
+# ---- oracle registry: the trusted process pins which callable an `oracle_id` names -------------------------
+
+_ORACLES: dict[str, tuple[OracleFn, str]] = {}
+
+
+def _const_fingerprint(value: Any) -> Any:
+    """Type-tagged fingerprint of a code constant: no two constants of different types can share an encoding
+    (`(1,)` vs `frozenset({1})`, `True` vs `1` vs `1.0`, `'x'` vs `b'x'`, a tuple vs a tag-shaped list)."""
+    kind = type(value)  # exact types throughout the oracle digest: `isinstance` honours a spoofed `__class__`
+    if kind is types.CodeType:
+        return ["code", _code_fingerprint(value)]
+    if kind is tuple:
+        return ["tuple", [_const_fingerprint(v) for v in value]]
+    if kind is frozenset:
+        return ["frozenset", sorted((_const_fingerprint(v) for v in value), key=repr)]
+    return f"{kind.__name__}:{value!r}"  # a STRING: never equal to a tagged list; the type name keeps scalars apart
+
+
+def _code_fingerprint(code: types.CodeType) -> dict[str, Any]:
+    return {
+        "co_code": code.co_code.hex(),
+        "consts": [_const_fingerprint(c) for c in code.co_consts],
+        "names": list(code.co_names),
+        "varnames": list(code.co_varnames),
+        "argcount": code.co_argcount,
+    }
+
+
+def _simple_fingerprint(value: Any) -> Any:
+    """Fingerprint of an EXACT immutable built-in value; anything else (list, dict, set, a subclass of a scalar
+    or container that could carry extra mutable state) is refused, so a pinned oracle can't be reconfigured
+    after registration."""
+    kind = type(value)  # exact type, never isinstance: a subclass may hold state this digest cannot see
+    # identity (`is`), never `in`/`==`: a type with a custom metaclass could answer `==` however it likes
+    if kind is type(None) or kind is bool or kind is int or kind is float or kind is str or kind is bytes:
+        return f"{kind.__name__}:{value!r}"
+    if kind is tuple:
+        return ["tuple", [_simple_fingerprint(v) for v in value]]
+    if kind is frozenset:
+        return ["frozenset", sorted((_simple_fingerprint(v) for v in value), key=repr)]
+    raise ValueError("an oracle may only capture or default to simple immutable values")
+
+
+def _kwdefaults_fingerprint(kwdefaults: Any) -> Any:
+    """`__kwdefaults__` is a dict by construction; it is encoded here, never accepted as a value."""
+    if kwdefaults is None:
+        return []
+    if type(kwdefaults) is not dict:
+        raise ValueError("an oracle's keyword-only defaults must be a plain mapping")
+    items = []
+    for key, value in kwdefaults.items():
+        if type(key) is not str:
+            raise ValueError("an oracle's keyword-only default names must be exact strings")
+        items.append([key, _simple_fingerprint(value)])
+    return sorted(items, key=lambda kv: kv[0])
+
+
+def oracle_fingerprint(fn: OracleFn) -> str:
+    """Digest of an oracle's own bytecode, constants, positional AND keyword-only defaults and captured values.
+
+    Only a plain Python function qualifies (not a bound method, `functools.partial`, class instance or
+    builtin): everything that configures it must be visible to this digest, so every default and every
+    closure cell has to be a simple immutable value.  Detects a label that no longer names the callable the
+    trusted caller pinned (or an oracle that changed since it was pinned).  It does not cover helper
+    functions or globals the oracle calls, and it is interpreter-version specific; it is not a defence
+    against in-process monkeypatching by code that already runs inside the trusted caller."""
+    # exact type, not `isinstance`: a proxy whose `__class__` property claims to be a function passes `isinstance`
+    # while keeping hidden mutable state behind the attributes it delegates
+    if type(fn) is not types.FunctionType or hasattr(fn, "__wrapped__"):
+        raise ValueError("an oracle must be a plain function")
+    code = fn.__code__
+    cells = []
+    for cell in fn.__closure__ or ():
+        try:
+            cells.append(_simple_fingerprint(cell.cell_contents))
+        except ValueError as exc:
+            raise ValueError("an oracle may only capture simple immutable values") from exc
+    return _canonical_sha(
+        {
+            "module": fn.__module__,
+            "qualname": fn.__qualname__,
+            "code": _code_fingerprint(code),
+            "closure": cells,
+            # never truth-tested: a falsey tuple subclass must not skip validation (`_simple_fingerprint` is exact-type)
+            "defaults": [] if fn.__defaults__ is None else _simple_fingerprint(fn.__defaults__),
+            "kwdefaults": _kwdefaults_fingerprint(fn.__kwdefaults__),
+        }
+    )
+
+
+def register_oracle(oracle_id: str, fn: OracleFn) -> str:
+    """Pin `oracle_id` to `fn` in the trusted process; returns its fingerprint.  Ids are immutable."""
+    if type(oracle_id) is not str or not _RULE_ID_RE.match(oracle_id):
+        raise ValueError("oracle_id must be a short identifier")
+    digest = oracle_fingerprint(fn)
+    existing = _ORACLES.get(oracle_id)
+    if existing is not None and existing[1] != digest:
+        raise ValueError("oracle_id is already pinned to a different oracle")
+    _ORACLES[oracle_id] = (fn, digest)
+    return digest
+
+
+def _pinned_oracle(oracle_id: str) -> tuple[OracleFn, str]:
+    entry = _ORACLES.get(oracle_id)
+    if entry is None:
+        raise ValueError("oracle_id is not pinned in this process (register_oracle)")
+    if oracle_fingerprint(entry[0]) != entry[1]:
+        raise ValueError("pinned oracle no longer matches its fingerprint")
+    return entry
+
+
+def _canonical_extra_state_dirs(value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, Mapping):
+        return {str(h): sorted(str(d) for d in dirs) for h, dirs in sorted(value.items())}
+    return sorted(str(d) for d in value)
+
+
+@dataclass(frozen=True)
+class TrustedVerifyPatchCustody:
+    """Everything the proposer must not be able to choose, held by the trusted caller.
+
+    `approved_baseline_goals` / `approved_baseline_head_tree` / `previous_release_version` must be derived by
+    the caller from the *authenticated* previous release (`tools/release_pipeline.py`
+    `derive_verify_patch_baseline`), never read from the proposer's tree.  Hosts are identified by their
+    `target_slug` AND Ed25519 host key throughout (`{slug: {"host_key", "sha256"}}`).  Home directories are
+    committed data (`host_home_dirs`, `fallback_home_dirs`), not callables, and the oracle is named by a
+    pinned `oracle_id` (`register_oracle`).  There is deliberately no `attempt` field: the retry counter
+    belongs to the ledger."""
+
+    site_repo: str
+    head_commit: str
+    head_tree: str
+    job_a_run_id: str
+    site_lock_sha256: str
+    previous_release_version: int
+    baseline_tendcf_snapshot: Path
+    expected_baseline_snapshot_sha256: str
+    base_site_dir: Path
+    candidate_site_dir: Path
+    target: TargetDefectSpec
+    oracle_id: str
+    approved_coordinates: tuple[ApprovedCoordinate, ...]
+    approved_baseline_goals: Mapping[str, Mapping[str, str]]
+    approved_baseline_head_tree: str
+    job_a_manifest_path: Path
+    job_b_handoff_manifest_sha256: str
+    proposer_key_ids: tuple[str, ...]
+    approved_coverage_changes: tuple[ApprovedDomainCoverage, ...] = ()
+    approved_source_changes: tuple[str, ...] = ()
+    fleet_manifest_relpath: str = "fleet.yml"
+    site_lock_relpath: str = "site.lock"
+    input_cache: Path | None = None
+    host_home_dirs: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
+    fallback_home_dirs: Mapping[str, str] = field(default_factory=dict)
+    extra_state_dirs: Mapping[str, Collection[str]] | Collection[str] | None = None
+
+    def __post_init__(self) -> None:
+        keys = self.proposer_key_ids
+        # a real, re-iterable collection (never a str/bytes or a single-use iterator), strictly validated and
+        # duplicate-free: exactly what Job B' accepts, so a signed receipt is never unusable downstream
+        if not isinstance(keys, (list, tuple, set, frozenset)) or not keys:
+            raise ValueError("proposer_key_ids must be a non-empty list/tuple/set of canonical ed25519 key ids")
+        if not all(is_strict_ed25519_keyid(k) for k in keys):
+            raise ValueError("proposer_key_ids must be valid canonical ed25519:<64 hex> key ids (not small-order points)")
+        if len(set(keys)) != len(keys):
+            raise ValueError("proposer_key_ids contains duplicates")
+        object.__setattr__(self, "proposer_key_ids", tuple(sorted(keys)))
+        for ident in self.approved_baseline_goals.values():
+            if not isinstance(ident, Mapping) or set(ident) != {"host_key", "sha256"}:
+                raise ValueError("approved_baseline_goals entries must be {host_key, sha256}")
+
+    def baseline_goals_doc(self) -> dict[str, dict[str, str]]:
+        return {
+            slug: {"host_key": self.approved_baseline_goals[slug]["host_key"], "sha256": self.approved_baseline_goals[slug]["sha256"]}
+            for slug in sorted(self.approved_baseline_goals)
+        }
+
+    def chain_id(self) -> str:
+        """Identity of one authoring chain: same repo, same authenticated baseline, same target defect.
+
+        Candidates are deliberately *not* part of it, so retrying with a different candidate spends the
+        same budget."""
+        t = self.target
+        return _canonical_sha(
+            {
+                "site_repo": self.site_repo,
+                "previous_release_version": self.previous_release_version,
+                "baseline_goals": self.baseline_goals_doc(),
+                "baseline_head_tree": self.approved_baseline_head_tree,
+                "target": [t.rule_id, t.host, t.domain, t.kind, t.entry_id, t.field],
+            }
+        )
+
+    def commitment_sha256(self) -> str:
+        """Digest of EVERY input the verification depends on (custody, oracle pin, home facts, scope).  The
+        release gate compares it with the value the trusted caller expects, so a receipt issued over
+        different coordinates/oracle/snapshot/path-classification facts is refused."""
+        _, oracle_digest = _pinned_oracle(self.oracle_id)
+        return _canonical_sha(
+            {
+                "chain_id": self.chain_id(),
+                "baseline_snapshot_sha256": self.expected_baseline_snapshot_sha256,
+                "oracle_id": self.oracle_id,
+                "oracle_sha256": oracle_digest,
+                "approved_coordinates": sorted(
+                    [c.host, c.domain, c.kind, c.entry_id, c.allow_absent, c.allow_privileged, c.allow_interlock_change]
+                    for c in self.approved_coordinates
+                ),
+                "approved_coverage_changes": sorted(
+                    [c.host, c.domain, c.allow_privileged] for c in self.approved_coverage_changes
+                ),
+                "approved_source_changes": sorted(self.approved_source_changes),
+                "job_b_handoff_manifest_sha256": self.job_b_handoff_manifest_sha256,
+                "head_commit": self.head_commit,
+                "head_tree": self.head_tree,
+                "job_a_run_id": self.job_a_run_id,
+                "site_lock_sha256": self.site_lock_sha256,
+                "proposer_key_ids": list(self.proposer_key_ids),
+                "fleet_manifest_relpath": self.fleet_manifest_relpath,
+                "site_lock_relpath": self.site_lock_relpath,
+                "input_cache": None if self.input_cache is None else os.fspath(self.input_cache),
+                "host_home_dirs": {h: dict(sorted(m.items())) for h, m in sorted(self.host_home_dirs.items())},
+                "fallback_home_dirs": dict(sorted(self.fallback_home_dirs.items())),
+                "extra_state_dirs": _canonical_extra_state_dirs(self.extra_state_dirs),
+            }
+        )
+
+
+# ---- the durable attempt ledger -------------------------------------------------------------------------
+
+
+_LEDGER_ALIAS_MAX_HOPS = 8
+
+
+def _close_fd_quietly(fd: int) -> None:
+    """Release a descriptor on a cleanup path; a failing close never masks the original outcome."""
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+@contextlib.contextmanager
+def _owned_fd(fd: int, message: str) -> Iterator[int]:
+    """Own `fd` for the block.  An exception already in flight is preserved (the close is then best-effort);
+    on a clean exit a failing `close` is a `VerifyLedgerError`, never silently discarded."""
+    try:
+        yield fd
+    except BaseException:
+        _close_fd_quietly(fd)
+        raise
+    try:
+        os.close(fd)
+    except OSError as exc:
+        raise VerifyLedgerError(message) from exc
+
+
+def _open_trusted_dir_chain(path: Path | str) -> int:
+    """Open the ledger directory by walking the ORIGINAL path component by component from `/`, no-follow.
+
+    No `realpath`: a symlink or writable ancestor anywhere in the path as written is seen, not erased.  The
+    path must be absolute, name something below `/`, and contain no `..`.  The leaf must belong to the
+    verifying account and be closed to group/other (`0o077`); every ancestor must belong to it or to root and
+    not be group/other-writable (a sticky shared directory such as `/tmp` is allowed: others cannot rename or
+    replace what is inside it).  The only symlinks admitted are root-owned system aliases (macOS `/var`,
+    `/tmp`, `/etc`) that sit in a root-owned, not group/other-writable directory, in a NON-leaf position, at
+    most `_LEDGER_ALIAS_MAX_HOPS` of them; every component they expand to is checked the same way.  An alias
+    target may use `..` (Linux `/var/run -> ../run`): it is the real parent of an already-verified directory."""
+    raw = os.fspath(path)
+    if "\x00" in raw or not os.path.isabs(raw):
+        raise VerifyLedgerError("ledger directory path must be absolute")
+    comps = [c for c in raw.split(os.sep) if c not in ("", ".")]
+    if not comps or ".." in comps:
+        raise VerifyLedgerError("ledger directory must be a directory below / and its path may not contain '..'")
+    pending = list(reversed(comps))
+    euid = os.geteuid()
+    hops = 0
+
+    def check_ancestor(st: os.stat_result) -> None:
+        if st.st_uid not in (0, euid) or (st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX):
+            raise VerifyLedgerError("ledger path has an untrusted or writable ancestor")
+
+    try:
+        fd = os.open(os.sep, _DIR_FLAGS)
+    except OSError as exc:
+        raise VerifyLedgerError("ledger directory unavailable") from exc
+    try:
+        check_ancestor(os.fstat(fd))
+        while pending:
+            part = pending.pop()
+            last = not pending
+            try:
+                nxt = os.open(part, _DIR_FLAGS, dir_fd=fd)
+            except OSError as exc:
+                if exc.errno not in (errno.ELOOP, errno.ENOTDIR) or last:
+                    raise
+                # possibly a symlink: only an exact root-owned alias in a root-owned closed directory, never the leaf
+                parent = os.fstat(fd)
+                lst = os.lstat(part, dir_fd=fd)
+                if not (stat.S_ISLNK(lst.st_mode) and lst.st_uid == 0 and parent.st_uid == 0 and not parent.st_mode & 0o022):
+                    raise VerifyLedgerError("ledger path contains a symlink or a non-directory") from exc
+                hops += 1
+                target = os.readlink(part, dir_fd=fd)
+                tparts = [c for c in target.split(os.sep) if c not in ("", ".")]
+                if hops > _LEDGER_ALIAS_MAX_HOPS or "\x00" in target or not tparts:
+                    raise VerifyLedgerError("ledger path alias is not acceptable") from exc
+                pending.extend(reversed(tparts))
+                if target.startswith(os.sep):
+                    # Open the replacement BEFORE releasing the current descriptor: if this open fails the handlers
+                    # below still own exactly one live `fd`, never a stale (possibly reused) number.
+                    root_fd = os.open(os.sep, _DIR_FLAGS)
+                    stale, fd = fd, root_fd
+                    _close_fd_quietly(stale)
+                continue
+            stale, fd = fd, nxt
+            _close_fd_quietly(stale)
+            st = os.fstat(fd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise VerifyLedgerError("ledger path component is not a directory")
+            if last:
+                if st.st_uid != euid or st.st_mode & 0o077:
+                    raise VerifyLedgerError("ledger directory must be owned by the verifier and closed to group/other")
+            else:
+                check_ancestor(st)
+        return fd
+    except VerifyLedgerError:
+        _close_fd_quietly(fd)
+        raise
+    except OSError as exc:
+        _close_fd_quietly(fd)
+        raise VerifyLedgerError("ledger directory unavailable") from exc
+
+
+def _validate_receipts_map(receipts: Any, started: int) -> None:
+    if not isinstance(receipts, dict) or len(receipts) > started:
+        raise VerifyLedgerError("ledger malformed")
+    seen: set[int] = set()
+    for sha, attempt in receipts.items():
+        if (
+            not isinstance(sha, str)
+            or not _SHA256_RE.match(sha)
+            or isinstance(attempt, bool)
+            or not isinstance(attempt, int)
+            or not 0 <= attempt < started
+            or attempt in seen  # exactly one receipt per reserved attempt
+        ):
+            raise VerifyLedgerError("ledger malformed")
+        seen.add(attempt)
+
+
+class VerifyAttemptLedger:
+    """Durable, trusted retry counter (`<= MAX_RETRIES` retries = `MAX_RETRIES + 1` admitted runs per chain).
+
+    The ledger lives in a directory owned by the verifying account and closed to group/other, below ancestors
+    nobody else can write (checked, no-follow, on every use).  A run is *reserved* (counted, fsynced) before
+    it starts, so a crash or a failed run can never refund an attempt.  The ledger must be explicitly
+    `initialize()`d once; a missing ledger afterwards is a refusal, never a silent reset.  The file is also
+    read by `tools/release_pipeline.py`, which refuses a receipt the ledger does not know or whose attempt
+    number differs from the recorded one.  A ledger is capped at `MAX_LEDGER_BYTES`; an update that would
+    exceed it is refused rather than evicting chains (eviction would refund attempts), so operators rotate
+    ledgers (e.g. per previous release version, which changes every chain id)."""
+
+    def __init__(self, path: Path | str) -> None:
+        raw = os.fspath(path)
+        self.path = Path(raw)
+        name = self.path.name
+        if name in ("", ".", "..") or "\x00" in raw or raw.endswith(os.sep) or raw.endswith(os.sep + "."):
+            raise VerifyLedgerError("invalid ledger file name")
+
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[int]:
+        dir_fd = _open_trusted_dir_chain(self.path.parent)
+        with _owned_fd(dir_fd, "ledger directory could not be released"):
+            try:
+                lock_fd = os.open(
+                    self.path.name + ".lock",
+                    os.O_RDWR | os.O_CREAT | _NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
+                    0o600,
+                    dir_fd=dir_fd,
+                )
+            except OSError as exc:
+                raise VerifyLedgerError("ledger lock unavailable") from exc
+            with _owned_fd(lock_fd, "ledger lock could not be released"):
+                try:
+                    st = os.fstat(lock_fd)
+                except OSError as exc:
+                    raise VerifyLedgerError("ledger lock unavailable") from exc
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+                    raise VerifyLedgerError("ledger lock must be a private regular file")
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                except OSError as exc:
+                    raise VerifyLedgerError("ledger lock unavailable") from exc
+                yield dir_fd
+
+    def _load(self, dir_fd: int) -> dict[str, Any]:
+        try:
+            fd = os.open(self.path.name, _FILE_FLAGS, dir_fd=dir_fd)
+        except FileNotFoundError as exc:
+            raise VerifyLedgerError("ledger missing (not initialized)") from exc
+        except OSError as exc:
+            raise VerifyLedgerError("ledger unreadable") from exc
+        with _owned_fd(fd, "ledger could not be released"):
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+                    raise VerifyLedgerError("ledger must be a private regular file owned by the verifier")
+                raw = _read_fd_bounded(fd, MAX_LEDGER_BYTES)
+            except (OSError, ReleaseJobAError) as exc:
+                raise VerifyLedgerError("ledger unreadable") from exc
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+            canonical = rfc8785.dumps(doc) == raw
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise VerifyLedgerError("ledger malformed") from exc
+        if not canonical or not isinstance(doc, dict) or set(doc) != _LEDGER_TOP_KEYS:
+            raise VerifyLedgerError("ledger malformed")
+        chains = doc["chains"]
+        if (
+            isinstance(doc["schema_version"], bool)
+            or doc["schema_version"] != 1
+            or doc["ledger_kind"] != LEDGER_KIND
+            or not isinstance(chains, dict)
+        ):
+            raise VerifyLedgerError("ledger malformed")
+        for cid, rec in chains.items():
+            if not _CHAIN_ID_RE.match(cid) or not isinstance(rec, dict) or set(rec) != _LEDGER_CHAIN_KEYS:
+                raise VerifyLedgerError("ledger malformed")
+            started = rec["attempts_started"]
+            if isinstance(started, bool) or not isinstance(started, int) or not 0 <= started <= MAX_RETRIES + 1:
+                raise VerifyLedgerError("ledger malformed")
+            _validate_receipts_map(rec["receipts"], started)
+        return doc
+
+    def _write(self, dir_fd: int, doc: Mapping[str, Any], *, create_only: bool) -> None:
+        data = rfc8785.dumps(doc)
+        if len(data) > MAX_LEDGER_BYTES:
+            raise VerifyLedgerError("ledger full (rotate it; chains are never evicted)")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        tmp = self.path.name if create_only else f".{self.path.name}.{os.urandom(8).hex()}.tmp"
+        try:
+            fd = os.open(tmp, flags, 0o600, dir_fd=dir_fd)  # O_EXCL: an existing file is never touched or removed
+        except OSError as exc:
+            raise VerifyLedgerError("ledger write failed") from exc
+        try:
+            try:
+                _write_all(fd, data)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            if not create_only:
+                os.replace(tmp, self.path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            os.fsync(dir_fd)
+        except OSError as exc:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp, dir_fd=dir_fd)  # only what this call created
+            raise VerifyLedgerError("ledger write failed") from exc
+
+    # ---- API
+    def initialize(self) -> None:
+        """Explicit first enrollment: create an empty ledger; refuses if one already exists."""
+        with self._locked() as dir_fd:
+            self._write(dir_fd, {"schema_version": 1, "ledger_kind": LEDGER_KIND, "chains": {}}, create_only=True)
+
+    def attempts_started(self, chain_id: str) -> int:
+        with self._locked() as dir_fd:
+            return int(self._load(dir_fd)["chains"].get(chain_id, {}).get("attempts_started", 0))
+
+    def reserve(self, chain_id: str, *, claimed_attempt: int | None = None) -> int | None:
+        """Admit one more run: returns its 0-based attempt number, or `None` when the budget is spent.
+
+        `claimed_attempt` is only ever *compared*, atomically under the same lock: a value that is not an int,
+        or is not the ledger's own count, raises `VerifyLedgerClaimMismatch` and spends nothing."""
+        if not isinstance(chain_id, str) or not _CHAIN_ID_RE.match(chain_id):
+            raise VerifyLedgerError("invalid chain id")
+        with self._locked() as dir_fd:
+            doc = self._load(dir_fd)
+            rec = doc["chains"].get(chain_id) or {"attempts_started": 0, "receipts": {}}
+            attempt = rec["attempts_started"]
+            if claimed_attempt is not None and (
+                isinstance(claimed_attempt, bool) or not isinstance(claimed_attempt, int) or claimed_attempt != attempt
+            ):
+                raise VerifyLedgerClaimMismatch("claimed attempt differs from the ledger's count")
+            if attempt > MAX_RETRIES:
+                return None
+            rec["attempts_started"] = attempt + 1
+            doc["chains"][chain_id] = rec
+            self._write(dir_fd, doc, create_only=False)
+            return int(attempt)
+
+    def record_receipt(self, chain_id: str, attempt: int, receipt_sha256: str) -> None:
+        if (
+            not isinstance(chain_id, str)
+            or not _CHAIN_ID_RE.match(chain_id)
+            or isinstance(attempt, bool)
+            or not isinstance(attempt, int)
+            or not isinstance(receipt_sha256, str)
+            or not _SHA256_RE.match(receipt_sha256)
+        ):
+            raise VerifyLedgerError("invalid receipt record")
+        with self._locked() as dir_fd:
+            doc = self._load(dir_fd)
+            rec = doc["chains"].get(chain_id)
+            if rec is None or not 0 <= attempt < rec["attempts_started"]:
+                raise VerifyLedgerError("receipt for an attempt that was never reserved")
+            if attempt in rec["receipts"].values():
+                raise VerifyLedgerError("a receipt is already recorded for this attempt")
+            rec["receipts"][receipt_sha256] = attempt
+            self._write(dir_fd, doc, create_only=False)
+
+
+@dataclass(frozen=True)
+class TrustedVerifyOutcome:
+    result: VerifyPatchResult
+    receipt: bytes | None = None
+    receipt_sha256: str | None = None
+
+
+def _refused(code: str, verdict: Verdict = Verdict.FAILED, attempt: int = 0) -> TrustedVerifyOutcome:
+    return TrustedVerifyOutcome(_early(attempt, "PRE", verdict, code))
+
+
+def _manifest_identity_matches(custody: TrustedVerifyPatchCustody) -> bool:
+    """The Job A manifest the verifier just bound must say exactly what the receipt is about to claim."""
+    try:
+        manifest = Path(custody.job_a_manifest_path)
+        raw = _read_regular_nofollow(manifest.parent.resolve(strict=True), manifest.name, max_bytes=MAX_MANIFEST_BYTES)
+        doc = json.loads(raw.decode("utf-8"))
+    except (ReleaseJobAError, OSError, RuntimeError, ValueError):
+        return False
+    return (
+        isinstance(doc, dict)
+        and _sha(raw) == custody.job_b_handoff_manifest_sha256
+        and doc.get("site_repo") == custody.site_repo
+        and doc.get("head_commit") == custody.head_commit
+        and doc.get("head_tree") == custody.head_tree
+        and doc.get("job_a_run_id") == custody.job_a_run_id
+        and doc.get("site_lock_sha256") == custody.site_lock_sha256
+    )
+
+
+def _home_resolver(mapping: Mapping[str, str]) -> Callable[[str], str | None]:
+    frozen = dict(mapping)
+    return lambda user: frozen.get(user)
+
+
+def run_trusted_verify_patch(
+    custody: TrustedVerifyPatchCustody,
+    *,
+    ledger_path: Path | str,
+    signer: Any,
+    claimed_attempt: int | None = None,
+    now: datetime.datetime | None = None,
+    ttl_seconds: int = DEFAULT_RECEIPT_TTL_SECONDS,
+) -> TrustedVerifyOutcome:
+    """Run `V1`-`V4` with a ledger-owned retry counter and sign a receipt over the verdict.
+
+    `claimed_attempt` exists only so a proposer-supplied count can be *rejected*: it is never used as the
+    counter, and any value other than the ledger's own current count is refused atomically before any work.
+    A receipt is issued for every verdict that ran (the release gate refuses all but `VERIFIED`); none is
+    issued when the budget is spent, the ledger is unusable or the run itself could not complete.  A
+    `VERIFIED` verdict is only returned when the Job A manifest it bound states exactly the release identity
+    (`site_repo`, `head_commit`, `head_tree`, `job_a_run_id`, `site.lock` digest) the receipt will claim.
+    """
+    if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) or not 60 <= ttl_seconds <= MAX_RECEIPT_TTL_SECONDS:
+        raise ValueError(f"ttl_seconds must be within [60, {MAX_RECEIPT_TTL_SECONDS}]")
+    oracle, oracle_digest = _pinned_oracle(custody.oracle_id)  # caller bug => raises before any attempt is spent
+    commitment = custody.commitment_sha256()
+    chain = custody.chain_id()
+    try:
+        attempt = VerifyAttemptLedger(ledger_path).reserve(chain, claimed_attempt=claimed_attempt)
+    except VerifyLedgerClaimMismatch:
+        return _refused("E_RETRY_BUDGET_EXCEEDED")
+    except VerifyLedgerError:
+        return _refused("E_INTERNAL_ERROR", Verdict.INCONCLUSIVE)
+    if attempt is None:
+        return _refused("E_RETRY_BUDGET_EXCEEDED")
+
+    result = verify_patch(
+        baseline_tendcf_snapshot=custody.baseline_tendcf_snapshot,
+        expected_baseline_snapshot_sha256=custody.expected_baseline_snapshot_sha256,
+        base_site_dir=custody.base_site_dir,
+        candidate_site_dir=custody.candidate_site_dir,
+        target=custody.target,
+        oracle=oracle,
+        approved_coordinates=custody.approved_coordinates,
+        approved_baseline_goals=custody.baseline_goals_doc(),
+        approved_coverage_changes=custody.approved_coverage_changes,
+        approved_source_changes=custody.approved_source_changes,
+        approved_baseline_head_tree=custody.approved_baseline_head_tree,
+        job_a_manifest_path=custody.job_a_manifest_path,
+        job_b_handoff_manifest_sha256=custody.job_b_handoff_manifest_sha256,
+        expected_head_commit=custody.head_commit,
+        fleet_manifest_relpath=custody.fleet_manifest_relpath,
+        site_lock_relpath=custody.site_lock_relpath,
+        input_cache=custody.input_cache,
+        pw_dir_resolver=_home_resolver(custody.fallback_home_dirs) if custody.fallback_home_dirs else None,
+        pw_dir_resolvers={h: _home_resolver(m) for h, m in custody.host_home_dirs.items()} or None,
+        extra_state_dirs=custody.extra_state_dirs,
+        attempt=attempt,
+    )
+    if result.attempt != attempt:  # e.g. an early refusal that reports attempt 0: the receipt carries the ledger's number
+        result = replace(result, attempt=attempt)
+    if result.verdict is Verdict.VERIFIED and not _manifest_identity_matches(custody):
+        failed = GateResult("V4", Verdict.FAILED, (TypedDiagnostic(gate="V4", code="E_V4_JOB_A_MANIFEST_MISMATCH"),))
+        result = replace(
+            result, verdict=Verdict.FAILED, gates=tuple(g for g in result.gates if g.gate != "V4") + (failed,)
+        )
+
+    current = (now or datetime.datetime.now(datetime.timezone.utc)).astimezone(datetime.timezone.utc)
+    by_slug = result.digests.get("candidate_goal_sha256_by_slug") or {}
+    body: dict[str, Any] = {
+        "schema_version": RECEIPT_SCHEMA_VERSION,
+        "attestation_kind": RECEIPT_KIND,
+        "site_repo": custody.site_repo,
+        "head_commit": custody.head_commit,
+        "head_tree": custody.head_tree,
+        "job_a_run_id": custody.job_a_run_id,
+        "site_lock_sha256": custody.site_lock_sha256,
+        "job_a_manifest_sha256": custody.job_b_handoff_manifest_sha256,
+        "previous_release_version": custody.previous_release_version,
+        "baseline_head_tree": custody.approved_baseline_head_tree,
+        "baseline_goals": custody.baseline_goals_doc(),
+        "candidate_goals": {
+            slug: {"host_key": result.candidate_host_keys.get(slug, ""), "sha256": by_slug[slug]} for slug in sorted(by_slug)
+        },
+        "custody_sha256": commitment,
+        "oracle_sha256": oracle_digest,
+        "proposer_key_ids": list(custody.proposer_key_ids),
+        "chain_id": chain,
+        "attempt": attempt,
+        "verdict": result.verdict.value,
+        "gates": {g.gate: g.verdict.value for g in result.gates},
+        "result_sha256": _sha(result.to_json_bytes()),
+        "issued_at": current.strftime(_TS_FMT),
+        "expires_at": (current + datetime.timedelta(seconds=ttl_seconds)).strftime(_TS_FMT),
+        "signer": signer.keyid,
+        "sig_alg": "ed25519",
+    }
+    signature = signer.sign(rfc8785.dumps(body))
+    if not isinstance(signature, str):
+        raise TypeError("signer.sign must return the signature string")
+    body["signature"] = signature
+    raw = rfc8785.dumps(body)
+    receipt_sha = _sha(raw)
+    try:
+        VerifyAttemptLedger(ledger_path).record_receipt(chain, attempt, receipt_sha)
+    except VerifyLedgerError:
+        return TrustedVerifyOutcome(result)  # unrecorded receipts are never released
+    return TrustedVerifyOutcome(result, raw, receipt_sha)
