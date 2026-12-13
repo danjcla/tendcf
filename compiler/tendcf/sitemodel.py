@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import tempfile
 from dataclasses import dataclass, field
@@ -131,6 +132,113 @@ def load_site_model(
     return yaml_plugin.load_site_model(services, roles, launchd_writers)
 
 
+# L6 diagnostic opacity. A recipe (YAML or evaluated Nix) is untrusted: its
+# values, mapping keys and file paths can carry private bytes (for example a
+# `builtins.readFile ./private.txt` assigned to an integer field). Opaque
+# findings therefore name only schema-derived facts: the schema pointer, the
+# validator keyword and, for `type`, the schema's own expected type names.
+_OPAQUE_MAX_FINDING = 240
+_OPAQUE_MAX_TOKEN = 64
+_OPAQUE_SAFE_TOKEN = re.compile(r"[^A-Za-z0-9._#$@-]")
+
+
+def _opaque_token(raw: Any) -> str:
+    """Bound and charset-restrict one schema-derived token (never instance data)."""
+    return _OPAQUE_SAFE_TOKEN.sub("?", str(raw))[:_OPAQUE_MAX_TOKEN]
+
+
+def _path_sort_key(err: Any) -> list[tuple[int, Any]]:
+    """Type-safe ordering: YAML permits `int`/`bool` mapping keys beside `str` keys."""
+    return [
+        (0, p) if isinstance(p, int) and not isinstance(p, bool) else (1, str(p))
+        for p in err.absolute_path
+    ]
+
+
+_STEP_AFTER_KEY = ("properties", "patternProperties", "prefixItems")
+_STEP_IF_NOT_LAST = (
+    "additionalProperties", "unevaluatedProperties", "items", "unevaluatedItems", "additionalItems",
+)
+_SKIP_WITH_KEY = ("allOf", "anyOf", "oneOf", "dependentSchemas")
+
+
+def _declared_steps(schema_path: list[Any]) -> list[str | None]:
+    """Align the schema path with the instance path, one entry per instance step.
+
+    An entry is the schema-declared property name when that step descended
+    through `properties` (the key is then schema text), else `None` (the step
+    came from `additionalProperties`, `patternProperties`, `items`, ... and the
+    instance key at that step is recipe data). Matching strictly per step stops
+    a recipe key that merely equals some declared name elsewhere on the path
+    (a bundle id `description`) from being shown.
+    """
+    steps: list[str | None] = []
+    i, n = 0, len(schema_path)
+    while i < n:
+        el = schema_path[i]
+        if el == "properties" and i + 1 < n:
+            steps.append(str(schema_path[i + 1]))
+            i += 2
+        elif el in _STEP_AFTER_KEY and i + 1 < n:
+            steps.append(None)
+            i += 2
+        elif el in _STEP_IF_NOT_LAST and i + 1 < n:
+            steps.append(None)
+            i += 1
+        elif el in _SKIP_WITH_KEY and i + 1 < n:
+            i += 2
+        else:
+            i += 1
+    return steps
+
+
+def opaque_schema_finding(err: Any, root: Any = None) -> str:
+    """Render one jsonschema `ValidationError` without any instance-derived text.
+
+    Never reads `err.instance` or `err.message` (which echo values). Instance
+    mapping keys are shown only when that exact step descended through the
+    schema's own `properties` (see `_declared_steps`); every other key becomes `*` (including YAML `int`/`bool`
+    mapping keys, which are recipe data). A numeric step is shown only when it
+    indexes an actual array in `root` (the instance that was validated); without
+    `root` every non-declared step is `*`.
+    """
+    schema_path = list(err.absolute_schema_path)
+    steps = _declared_steps(schema_path)
+    pointer_parts = []
+    node = root
+    for idx, part in enumerate(err.absolute_path):
+        declared = steps[idx] if idx < len(steps) else None
+        if isinstance(part, str):
+            pointer_parts.append(_opaque_token(part) if declared is not None and part == declared else "*")
+        elif isinstance(part, int) and not isinstance(part, bool) and isinstance(node, list):
+            pointer_parts.append(str(part))
+        else:
+            pointer_parts.append("*")
+        try:
+            node = node[part]
+        except (TypeError, KeyError, IndexError):
+            node = None
+    pointer = "/" + "/".join(pointer_parts)
+    schema_pointer = "/" + "/".join(_opaque_token(p) for p in schema_path)
+    keyword = _opaque_token(err.validator)
+    out = f"{pointer}: schema_violation ({keyword}) schema={schema_pointer}"
+    if err.validator == "type":
+        expected = err.validator_value
+        names = expected if isinstance(expected, list) else [expected]
+        out += " expected=" + ",".join(_opaque_token(n) for n in names[:4])
+    elif err.validator == "required" and isinstance(err.instance, dict):
+        # Names come from the schema's own `required` list; only membership of
+        # the instance is consulted, never its content.
+        missing = [n for n in err.validator_value if n not in err.instance]
+        out += " missing=" + ",".join(_opaque_token(n) for n in missing[:4])
+    return out[:_OPAQUE_MAX_FINDING]
+
+
+def _opaque_label(section: str) -> str:
+    """Logical Site Model section label; never the file or `--nix-entry` name."""
+    return f"site-model#{section}"
+
+
 class Schemas:
     """tendcf's `schema/` directory, loaded into one `$ref` registry.
 
@@ -192,24 +300,41 @@ class Schemas:
             self.schemas[name], registry=self.registry, format_checker=FormatChecker()
         )
 
+    def opaque_errors(self, name: str, instance: Any) -> list[str]:
+        """Every validation error as a bounded, instance-free (`L6`) diagnostic."""
+        validator = self.validator(name)
+        return [
+            opaque_schema_finding(err, instance)
+            for err in sorted(validator.iter_errors(instance), key=_path_sort_key)
+        ]
+
     def errors(self, name: str, instance: Any) -> list[str]:
         """Every validation error as `pointer: message`, best-first."""
         validator = self.validator(name)
         found = []
-        for err in sorted(validator.iter_errors(instance), key=lambda e: list(e.absolute_path)):
+        for err in sorted(validator.iter_errors(instance), key=_path_sort_key):
             pointer = "/" + "/".join(str(p) for p in err.absolute_path)
             found.append(f"{pointer}: {err.message}")
         return found
 
 
-def validate_site_model(model: SiteModel, schemas: Schemas) -> list[str]:
-    """Schema-validate every Site Model file; returns findings (empty = OK)."""
+def validate_site_model(model: SiteModel, schemas: Schemas, *, opaque: bool = False) -> list[str]:
+    """Schema-validate every Site Model file; returns findings (empty = OK).
+
+    `opaque=True` (release/CI paths, both frontends) emits `L6` findings that
+    never echo recipe-derived values, keys or filesystem paths.
+    """
     findings: list[str] = []
-    for attr, schema_name in SCHEMA_FOR.items():
-        doc: Document = getattr(model, attr)
-        for err in schemas.errors(schema_name, doc.data):
-            findings.append(f"{doc.path}: {err}")
+    checks = [(section, getattr(model, section), name) for section, name in SCHEMA_FOR.items()]
     if model.user_scope is not None:
-        for err in schemas.errors(USER_SCOPE_SCHEMA, model.user_scope.data):
-            findings.append(f"{model.user_scope.path}: {err}")
+        checks.append(("user_scope", model.user_scope, USER_SCOPE_SCHEMA))
+    for section, doc, schema_name in checks:
+        if opaque:
+            label = _opaque_label(section)
+            errs = schemas.opaque_errors(schema_name, doc.data)
+        else:
+            label = str(doc.path)
+            errs = schemas.errors(schema_name, doc.data)
+        for err in errs:
+            findings.append(f"{label}: {err}")
     return findings

@@ -24,6 +24,10 @@ Hardening enforced before launching `nix-instantiate`:
   configuration paths, closes stdin (`DEVNULL`), and bounds execution with a
   finite timeout (default 300 s, matching `tests/nix/run_nix_eval.py`) and byte
   limits on stdout and stderr.
+- Runs `nix-instantiate` under a dedicated single-owner supervisor (this file run
+  as `python -I -S eval.py --supervise`; see "Single-owner supervisor" below), so
+  the caller's threads, `SIGCHLD` disposition and `waitpid(-1)` reapers can never
+  discard, steal or race the child's exit status or its process-group cleanup.
 """
 
 from __future__ import annotations
@@ -31,15 +35,18 @@ from __future__ import annotations
 import json
 import math
 import os
+import secrets
 import selectors
 import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
+import threading
 import time
-from collections.abc import Mapping
-from contextlib import suppress
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -258,57 +265,645 @@ def _nix_executable(
     return exe
 
 
-def _run_nix(argv: list[str], env: Mapping[str, str], cwd: str, timeout: float) -> bytearray:
-    """Drain both POSIX pipes under one deadline, retaining only bounded stdout."""
-    deadline = time.monotonic() + timeout
-    stdout = bytearray()
-    sizes = {"stdout": 0, "stderr": 0}
+class _CallerSignal(BaseException):
+    """Internal: a `SIGTERM`/`SIGHUP` reached the caller while `nix-instantiate` ran.
+
+    Derives from `BaseException` so no `except OSError`/`except NixEvalError` on
+    the way out can swallow it before the process-group cleanup `finally` runs.
+    It is only ever raised by ordinary code (`_CallerSignalGuard.check`), never
+    from inside a signal handler.
+    """
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(signum)
+        self.signum = signum
+
+
+_CALLER_SIGNALS: tuple[int, ...] = tuple(
+    getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)
+)
+
+
+class _CallerSignalGuard:
+    """Temporary `SIGTERM`/`SIGHUP` handlers that turn a caller signal into cleanup.
+
+    The child runs with `start_new_session=True`, so a `SIGTERM`/`SIGHUP` aimed at
+    the caller's own process group (`timeout(1)`, a job runner) never reaches it.
+
+    The handler never touches the child and never raises: it appends the signal to
+    `received` (ordered, distinct) and writes a byte to a private wake pipe that
+    the evaluation loop selects on. The main flow then calls `check()`, which
+    raises `_CallerSignal` from ordinary code, so the existing `finally:` is the
+    only place that signals the process group, and only while the leader is
+    unreaped. That gives one owner for every reap and no PID-reuse window.
+    `_run_nix` replays every recorded signal, in order, once the handlers are
+    restored.
+
+    Handlers can only be installed from the main thread (`signal.signal` raises
+    `ValueError` elsewhere), and a signal the caller already ignores (`nohup`
+    `SIGHUP`) is left ignored; there the guard is inert for that signal.
+    """
+
+    def __init__(self) -> None:
+        self.received: list[int] = []
+        self.wake_fd: int | None = None  # read end; `None` when the guard is inert
+        self._wake_w: int | None = None
+        self._previous: dict[int, Any] = {}
+
+    def _handler(self, signum: int, _frame: Any) -> None:
+        if signum not in self.received:
+            self.received.append(signum)
+        if self._wake_w is not None:
+            with suppress(OSError):  # full pipe: a wake byte is already pending
+                os.write(self._wake_w, b"\0")
+
+    def check(self) -> None:
+        """Raise `_CallerSignal` (from ordinary code) if a caller signal was recorded."""
+        if self.received:
+            raise _CallerSignal(self.received[0])
+
+    def drain_wake(self) -> None:
+        if self.wake_fd is not None:
+            with suppress(OSError):
+                os.read(self.wake_fd, 4096)
+
+    @contextmanager
+    def installed(self) -> Iterator[_CallerSignalGuard]:
+        if threading.current_thread() is not threading.main_thread():
+            yield self
+            return
+        try:
+            read_fd, write_fd = os.pipe()
+            # Record ownership at once: if either `set_blocking` raises, both
+            # descriptors are still closed below.
+            self.wake_fd, self._wake_w = read_fd, write_fd
+            os.set_blocking(read_fd, False)
+            os.set_blocking(write_fd, False)
+            for signum in _CALLER_SIGNALS:
+                if signal.getsignal(signum) == signal.SIG_IGN:
+                    continue  # the caller ignores it (nohup): nothing to propagate
+                self._previous[signum] = signal.signal(signum, self._handler)
+        except (ValueError, OSError):
+            # Never run the evaluator with cancellation silently disabled.
+            self._restore()
+            self._close_wake()
+            raise NixEvalError(
+                "failed to prepare caller-signal handling", code="nix_eval_failed"
+            ) from None
+        try:
+            yield self
+        finally:
+            self._restore()
+            self._close_wake()
+
+    def _restore(self) -> None:
+        for signum, previous in self._previous.items():
+            with suppress(ValueError, OSError):
+                signal.signal(signum, previous if previous is not None else signal.SIG_DFL)
+        self._previous = {}
+
+    def _close_wake(self) -> None:
+        for fd in (self.wake_fd, self._wake_w):
+            if fd is not None:
+                with suppress(OSError):
+                    os.close(fd)
+        self.wake_fd = self._wake_w = None
+
+    def redeliver(self, signum: int) -> None:
+        """After handlers are restored: let the caller's own disposition see the signal.
+
+        `raise_signal` runs a Python handler with a real stack frame, and the
+        default action terminates the process as it would have without us.
+        """
+        signal.raise_signal(signum)
+
+
+def _replay_signals(guard: _CallerSignalGuard, pending: list[int]) -> None:
+    """Replay `pending` in order; a handler that raises must not drop the later ones."""
+    if not pending:
+        return
     try:
-        with subprocess.Popen(
-            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=env, cwd=cwd, start_new_session=True,
-        ) as proc:
+        guard.redeliver(pending[0])
+    finally:
+        _replay_signals(guard, pending[1:])
+
+
+# --- Single-owner supervisor -------------------------------------------------------------------
+#
+# `nix-instantiate` never runs as a child of the caller's process. It runs under a
+# dedicated supervisor: this very file executed as `python -I -S eval.py --supervise`,
+# a fresh single-threaded interpreter that sets `SIGCHLD = SIG_DFL` itself (the
+# pattern of `compiler/tendcf/_probe_supervisor.py`). Nothing else in that process can
+# wait for the child, so the supervisor's `returncode is None` check really proves the
+# process group is unreaped, and `os.killpg` runs only then. The caller (this process,
+# any thread, any `SIGCHLD` disposition, any `waitpid(-1)` reaper) never reaps, signals
+# or changes the disposition for `nix-instantiate` or its group, and sends no signal to
+# anything: cancelling is closing the supervisor's control pipe (stdin EOF), which also
+# fires if the caller dies.
+#
+# Protocol. Parent -> supervisor stdin: one JSON config line, then the pipe stays open
+# as the control channel. Supervisor -> parent stdout: one JSON header line, then
+# `out_len` raw bytes of `nix-instantiate`'s stdout (only for a clean exit 0).
+
+_FRAME_VERSION = 1
+_SUPERVISOR_ERRORS = frozenset({"timeout", "output_limit", "interrupted", "os_error", "bad_config"})
+_SUPERVISOR_GRACE_SECONDS = 15.0
+_SUPERVISOR_CONFIG_SECONDS = 10.0
+_MAX_CONFIG_BYTES = 1024 * 1024
+_MAX_HEADER_BYTES = 4096
+_SUPERVISOR_FLAG = "--supervise"
+_PARENT_POLL_SECONDS = 0.1
+_MAX_HELLO_BYTES = 128
+_HELLO_ALPHABET = frozenset(b"0123456789abcdef")
+
+
+def _supervise(
+    cfg: Mapping[str, Any], ctl_fd: int | None, wake_fd: int | None
+) -> tuple[dict[str, Any], bytes]:
+    """Run `cfg["argv"]` to completion as its only waiter; return `(header, stdout)`.
+
+    Single-owner rules: the leader is reaped here and nowhere else; the group is
+    signalled only while `returncode is None`; `EOF` on `ctl_fd` (the parent
+    cancelled or died) and any byte on `wake_fd` (a signal reached the supervisor)
+    cancel the run. Output over its cap or past the deadline never leaves this
+    function.
+    """
+    header: dict[str, Any] = {"v": _FRAME_VERSION, "error": None, "rc": None, "stream": None}
+    deadline = time.monotonic() + float(cfg["timeout"])
+    parent_pid = cfg.get("parent_pid")  # `None`: no liveness check (in-process tests)
+    limits = {"stdout": int(cfg["max_stdout"]), "stderr": int(cfg["max_stderr"])}
+    sizes = {"stdout": 0, "stderr": 0}
+    stdout = bytearray()
+    try:
+        proc = subprocess.Popen(
+            list(cfg["argv"]), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, env=dict(cfg["env"]), cwd=cfg["cwd"], start_new_session=True,
+        )
+    except (OSError, ValueError):
+        header["error"] = "os_error"
+        return header, b""
+    error: str | None = None
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ, "stdout")
+            selector.register(proc.stderr, selectors.EVENT_READ, "stderr")
+            open_streams = 2
+            if ctl_fd is not None:
+                selector.register(ctl_fd, selectors.EVENT_READ, "ctl")
+            if wake_fd is not None:
+                selector.register(wake_fd, selectors.EVENT_READ, "wake")
+            while error is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    error = "timeout"
+                    break
+                if parent_pid is not None and os.getppid() != parent_pid:
+                    # The caller is gone but a forked sibling may still hold the
+                    # control pipe's write end open, so EOF alone cannot be relied on.
+                    error = "interrupted"
+                    break
+                wait_for = remaining if parent_pid is None else min(remaining, _PARENT_POLL_SECONDS)
+                if open_streams == 0:
+                    returncode = proc.poll()
+                    if returncode is not None:
+                        header["rc"] = returncode
+                        break
+                    wait_for = min(wait_for, 0.05)
+                for key, _ in selector.select(wait_for):
+                    kind = key.data
+                    if kind == "wake":
+                        error = "interrupted"
+                    elif kind == "ctl":
+                        if not os.read(key.fd, 4096):
+                            error = "interrupted"
+                    else:
+                        chunk = os.read(key.fd, min(64 * 1024, limits[kind] - sizes[kind] + 1))
+                        if not chunk:
+                            selector.unregister(key.fileobj)
+                            open_streams -= 1
+                            continue
+                        sizes[kind] += len(chunk)
+                        if sizes[kind] > limits[kind]:
+                            error, header["stream"] = "output_limit", kind
+                        elif kind == "stdout":
+                            stdout.extend(chunk)
+                    if error is not None:
+                        break
+    finally:
+        # The only place the group is signalled: this process is the only waiter,
+        # so `returncode is None` proves the leader is unreaped and its pid (the
+        # group id) cannot have been recycled. XNU `killpg` can return EPERM when
+        # only zombies remain in the group; that must never replace the error
+        # already decided above.
+        if proc.returncode is None:
+            with suppress(ProcessLookupError, PermissionError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        with suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=10)
+        for stream in (proc.stdout, proc.stderr):
+            with suppress(OSError):
+                stream.close()
+    header["error"] = error
+    if error is not None:
+        header["rc"] = None
+        return header, b""
+    return header, (bytes(stdout) if header["rc"] == 0 else b"")
+
+
+def _read_hello_line(fd: int, deadline: float, parent_pid: int) -> bytes:
+    """Read the caller's identity nonce (one short hex line), consuming exactly that line.
+
+    The caller sends it only after it has opened its pidfd on this process; echoing
+    it back proves to the caller that this process was alive after that moment, so
+    the pidfd cannot be bound to a recycled pid.
+    """
+    os.set_blocking(fd, False)
+    data = bytearray()
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or os.getppid() != parent_pid:
+                raise ValueError("hello")
+            if not selector.select(min(remaining, _PARENT_POLL_SECONDS)):
+                continue
             try:
-                with selectors.DefaultSelector() as selector:
-                    selector.register(proc.stdout, selectors.EVENT_READ, ("stdout", MAX_STDOUT_BYTES))
-                    selector.register(proc.stderr, selectors.EVENT_READ, ("stderr", MAX_STDERR_BYTES))
-                    while selector.get_map():
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise subprocess.TimeoutExpired(argv, timeout)
-                        for key, _ in selector.select(remaining):
-                            stream, limit = key.data
-                            chunk = os.read(key.fd, min(64 * 1024, limit - sizes[stream] + 1))
-                            if not chunk:
-                                selector.unregister(key.fileobj)
-                                continue
-                            sizes[stream] += len(chunk)
-                            if sizes[stream] > limit:
-                                raise NixEvalError(
-                                    f"nix-instantiate exceeded its {stream} limit of {limit} bytes",
-                                    code="nix_eval_output_limit",
-                                )
-                            if stream == "stdout":
-                                stdout.extend(chunk)
-                returncode = proc.wait(timeout=max(0, deadline - time.monotonic()))
-            finally:
-                # The leader may already have exited while descendants hold
-                # the pipes. Check without polling so its PID stays reserved
-                # until Popen reaps it.
-                if proc.returncode is None:
-                    with suppress(ProcessLookupError):
-                        os.killpg(proc.pid, signal.SIGKILL)
-    except subprocess.TimeoutExpired:
+                byte = os.read(fd, 1)
+            except BlockingIOError:
+                continue
+            if not byte:
+                raise ValueError("hello eof")
+            if byte == b"\n":
+                break
+            data.extend(byte)
+            if len(data) >= _MAX_HELLO_BYTES:
+                raise ValueError("hello too long")
+    if not data or not all(c in _HELLO_ALPHABET for c in data):
+        raise ValueError("hello")
+    return bytes(data)
+
+
+def _read_config_line(fd: int, deadline: float, parent_pid: int | None = None) -> dict[str, Any]:
+    """Read the one-line JSON config; give up on EOF, the deadline, or a vanished parent.
+
+    `parent_pid` (when given) is the pid the supervisor was started under; the
+    wait is sliced so a parent that died without closing the pipe (a forked sibling
+    may hold its write end) is noticed.
+    """
+    data = bytearray()
+    os.set_blocking(fd, False)  # a stalled upload must never block past the poll slice
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        while b"\n" not in data:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or len(data) > _MAX_CONFIG_BYTES:
+                raise ValueError("config")
+            if parent_pid is not None and os.getppid() != parent_pid:
+                raise ValueError("config parent gone")
+            if not selector.select(min(remaining, _PARENT_POLL_SECONDS)):
+                continue
+            try:
+                chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                raise ValueError("config eof")
+            data.extend(chunk)
+    cfg = json.loads(bytes(data).split(b"\n", 1)[0].decode("utf-8"))
+    version = cfg.get("v") if isinstance(cfg, dict) else None
+    if not isinstance(version, int) or isinstance(version, bool) or version != _FRAME_VERSION:
+        raise ValueError("config version")
+    parent_pid = cfg.get("parent_pid")
+    if not isinstance(parent_pid, int) or isinstance(parent_pid, bool) or parent_pid <= 0:
+        raise ValueError("config parent_pid")
+    return cfg
+
+
+def _write_report(fd: int, payload: bytes, parent_pid: int | None, deadline: float) -> None:
+    """Deliver the report without ever blocking on a reader that may never come.
+
+    The pipe is non-blocking and written from a selector loop in short slices that
+    also watch the parent (a forked sibling can keep the read end open after the
+    caller died) and a delivery deadline. A closed reader, a vanished parent or an
+    expired deadline just end the write: there is nobody left to report to.
+    """
+    os.set_blocking(fd, False)
+    view = memoryview(payload)
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_WRITE)
+        while view:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or (parent_pid is not None and os.getppid() != parent_pid):
+                return
+            if not selector.select(min(remaining, _PARENT_POLL_SECONDS)):
+                continue
+            try:
+                view = view[os.write(fd, view):]
+            except (BlockingIOError, InterruptedError):
+                continue
+            except OSError:  # the reader closed its end
+                return
+
+
+def _supervisor_main() -> int:
+    """Entry point of the supervisor process (`python -I -S eval.py --supervise`)."""
+    if hasattr(signal, "SIGCHLD"):
+        # Set, never assumed: an ignored SIGCHLD is inherited across exec and would
+        # let the kernel discard the child's status.
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    started_under = os.getppid()
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+
+    def on_signal(_signum: int, _frame: Any) -> None:
+        with suppress(OSError):
+            os.write(wake_w, b"\0")
+
+    for signum in _CALLER_SIGNALS:
+        signal.signal(signum, on_signal)
+    parent_pid: int | None = started_under
+    try:
+        hello = _read_hello_line(0, time.monotonic() + _SUPERVISOR_CONFIG_SECONDS, started_under)
+        _write_report(1, hello + b"\n", started_under, time.monotonic() + _SUPERVISOR_CONFIG_SECONDS)
+        cfg = _read_config_line(0, time.monotonic() + _SUPERVISOR_CONFIG_SECONDS, started_under)
+        parent_pid = cfg["parent_pid"]
+        header, out = _supervise(cfg, 0, wake_r)
+    except (ValueError, OSError, KeyError, TypeError, UnicodeDecodeError):
+        header, out = {"v": _FRAME_VERSION, "error": "bad_config", "rc": None, "stream": None}, b""
+    header["out_len"] = len(out)
+    _write_report(
+        1, json.dumps(header, sort_keys=True).encode("ascii") + b"\n" + out, parent_pid,
+        time.monotonic() + _SUPERVISOR_GRACE_SECONDS,
+    )
+    return 0
+
+
+def _supervisor_command() -> list[str]:
+    return [sys.executable, "-I", "-S", os.path.realpath(__file__), _SUPERVISOR_FLAG]
+
+
+def _decode_frame(frame: bytes, timeout: float) -> bytearray:
+    """Turn the supervisor's report into stdout bytes or the matching `NixEvalError`."""
+    failed = NixEvalError("nix-instantiate supervisor returned an invalid report", code="nix_eval_failed")
+    newline = frame.find(b"\n", 0, _MAX_HEADER_BYTES)
+    if newline < 0:
+        raise failed
+    try:
+        header = json.loads(frame[:newline].decode("ascii"))
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        raise failed from None
+    out = frame[newline + 1:]
+
+    def is_int(value: Any) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    if not isinstance(header, dict) or not is_int(header.get("v")) or header["v"] != _FRAME_VERSION:
+        raise failed
+    if "error" not in header:
+        raise failed
+    error, rc, stream = header["error"], header.get("rc"), header.get("stream")
+    if not (error is None or (isinstance(error, str) and error in _SUPERVISOR_ERRORS)):
+        raise failed
+    if not (rc is None or is_int(rc)) or not (stream is None or isinstance(stream, str)):
+        raise failed
+    if not is_int(header.get("out_len")) or header["out_len"] != len(out):
+        raise failed
+    if error == "timeout":
+        raise NixEvalError(f"nix-instantiate timed out after {timeout}s", code="nix_eval_timeout")
+    if error == "output_limit":
+        stream = header.get("stream")
+        if stream not in ("stdout", "stderr"):
+            raise failed
+        limit = MAX_STDOUT_BYTES if stream == "stdout" else MAX_STDERR_BYTES
         raise NixEvalError(
-            f"nix-instantiate timed out after {timeout}s", code="nix_eval_timeout"
+            f"nix-instantiate exceeded its {stream} limit of {limit} bytes", code="nix_eval_output_limit"
+        )
+    if error == "interrupted":
+        raise NixEvalError("nix-instantiate was interrupted", code="nix_eval_interrupted")
+    if error == "os_error":
+        raise NixEvalError("failed to run nix-instantiate", code="nix_eval_failed")
+    if error is not None or header.get("rc") is None:
+        raise failed
+    if header["rc"] != 0:
+        raise NixEvalError(
+            f"nix-instantiate exited {header['rc']}", code="nix_eval_failed", returncode=header["rc"]
+        )
+    return bytearray(out)
+
+
+def _open_pidfd(pid: int) -> int | None:
+    """A kernel handle on the supervisor child, immune to pid reuse (Linux); else `None`."""
+    if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+        with suppress(OSError):
+            return os.pidfd_open(pid, 0)
+    return None
+
+
+def _kill_stalled_supervisor(proc: subprocess.Popen[bytes], pidfd: int | None) -> None:
+    """SIGKILL a supervisor that never read a complete config (no `nix-instantiate` exists).
+
+    This is the only signal the caller ever sends, and only in that case: there is
+    no evaluator or process group to protect, so nothing else is lost. `pidfd` is
+    passed only once the identity handshake has proved the supervisor was alive
+    after the pidfd was opened (so the pidfd cannot name a recycled pid); the kernel
+    then guarantees the signal reaches that process, even under `SIGCHLD=SIG_IGN` or
+    a `waitpid(-1)` reaper on any thread. With `pidfd` `None` (no pidfd on this
+    platform, `pidfd_open` failed, or identity not proved yet) no pid signal of any
+    kind is sent, not even `Popen.kill`: the caller has already closed the control
+    pipe, so a real supervisor exits on that EOF, and every wait is bounded.
+    """
+    if pidfd is not None:
+        with suppress(OSError):
+            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+
+
+def _finish_supervisor(
+    proc: subprocess.Popen[bytes],
+    pidfd: int | None = None,
+    config_delivered: bool = True,
+    grace: float | None = None,
+) -> None:
+    """Cancel (close the control pipe), drain the report, and reap the supervisor.
+
+    Closing stdin is the only cancellation signal; the supervisor then kills and
+    reaps `nix-instantiate` itself. A supervisor that never received the whole
+    config (`config_delivered` false) has not started anything, so if it does not
+    exit promptly on the EOF it is killed through its pidfd (`_kill_stalled_supervisor`).
+    Every wait here is bounded; `grace` (default: the full grace period) is shortened by the
+    caller when the supervisor's identity was never proved.
+    """
+    if grace is None:
+        grace = _SUPERVISOR_GRACE_SECONDS
+    with suppress(OSError):
+        proc.stdin.close()
+    if not config_delivered:
+        with suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=min(1.0, grace))
+        if proc.returncode is None:
+            _kill_stalled_supervisor(proc, pidfd)
+    deadline = time.monotonic() + grace  # a fresh budget for drain and reap
+    with selectors.DefaultSelector() as selector:
+        with suppress(OSError, ValueError):
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            while selector.get_map() and time.monotonic() < deadline:
+                for key, _ in selector.select(0.5):
+                    try:
+                        chunk = os.read(key.fd, 65536)
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+    with suppress(subprocess.TimeoutExpired, OSError):
+        proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+    with suppress(OSError):
+        proc.stdout.close()
+
+
+def _run_nix(argv: list[str], env: Mapping[str, str], cwd: str, timeout: float) -> bytearray:
+    """Run `nix-instantiate` under the single-owner supervisor and return its stdout.
+
+    A `SIGTERM`/`SIGHUP` delivered to the caller cancels the supervisor (control
+    pipe closed), which kills the child's process group. Once the handlers are
+    restored, on every exit path (success, `NixEvalError`, interruption), every
+    recorded signal is passed on, in arrival order, to the caller's own
+    disposition; if that does not terminate the process, an interrupted
+    evaluation still fails closed with `nix_eval_interrupted`.
+    """
+    guard = _CallerSignalGuard()
+    try:
+        try:
+            with guard.installed():
+                return _run_nix_guarded(argv, env, cwd, timeout, guard)
+        finally:
+            _replay_signals(guard, list(guard.received))
+    except _CallerSignal as caught:
+        raise NixEvalError(
+            f"nix-instantiate interrupted by signal {caught.signum}", code="nix_eval_interrupted"
         ) from None
+
+
+def _run_nix_guarded(
+    argv: list[str], env: Mapping[str, str], cwd: str, timeout: float, guard: _CallerSignalGuard
+) -> bytearray:
+    guard.check()  # already signalled: do not spawn anything
+    config = json.dumps(
+        {
+            "v": _FRAME_VERSION, "argv": list(argv), "env": dict(env), "cwd": cwd,
+            "timeout": timeout, "max_stdout": MAX_STDOUT_BYTES, "max_stderr": MAX_STDERR_BYTES,
+            "parent_pid": os.getpid(),
+        }
+    ).encode("ascii") + b"\n"
+    deadline = time.monotonic() + timeout  # also bounds the config upload, which the supervisor cannot police yet
+    hard_deadline = deadline + _SUPERVISOR_GRACE_SECONDS
+    try:
+        proc = subprocess.Popen(
+            _supervisor_command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, env={"PATH": os.defpath, "LC_ALL": "C"}, cwd=cwd,
+            close_fds=True, start_new_session=True,
+        )
     except OSError as exc:
         raise NixEvalError("failed to run nix-instantiate", code="nix_eval_failed") from exc
-    if returncode != 0:
-        raise NixEvalError(
-            f"nix-instantiate exited {returncode}", code="nix_eval_failed", returncode=returncode
-        )
-    return stdout
+    frame = bytearray()
+    pidfd = _open_pidfd(proc.pid)
+    # Identity handshake, strictly after the pidfd exists: the supervisor echoes this
+    # nonce, which proves it was alive after `pidfd_open` returned, so the pidfd names
+    # it and not a recycled pid. Only then may the pidfd be used to signal.
+    hello = secrets.token_hex(16).encode("ascii") + b"\n"
+    hello_out = memoryview(hello)
+    pending = memoryview(config)  # sent only once the handshake completed
+    handshaken = False
+    stdin_fd = -1
+    try:
+        limit = MAX_STDOUT_BYTES + _MAX_HEADER_BYTES
+        try:
+            stdin_fd = proc.stdin.fileno()
+            os.set_blocking(stdin_fd, False)  # a supervisor that never reads cannot block us
+        except OSError as exc:
+            raise NixEvalError("failed to run nix-instantiate", code="nix_eval_failed") from exc
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ, "frame")
+            selector.register(stdin_fd, selectors.EVENT_WRITE, "stdin")
+            stdin_registered = True
+            if guard.wake_fd is not None:
+                selector.register(guard.wake_fd, selectors.EVENT_READ, "wake")
+            guard.check()  # delivered between spawn and here
+            eof = False
+            while not eof:
+                now = time.monotonic()
+                # Until the handshake and the whole config are delivered the supervisor
+                # has not started the evaluation, so the caller's own deadline applies;
+                # afterwards the supervisor enforces it and gets a grace period to report.
+                incomplete = bool(hello_out) or bool(pending) or not handshaken
+                limit_at = deadline if incomplete else hard_deadline
+                if limit_at - now <= 0:
+                    raise NixEvalError(
+                        f"nix-instantiate timed out after {timeout}s", code="nix_eval_timeout"
+                    )
+                for key, _ in selector.select(limit_at - now):
+                    kind = key.data
+                    if kind == "wake":
+                        guard.drain_wake()
+                    elif kind == "stdin":
+                        outbound = hello_out if hello_out else pending
+                        try:
+                            sent = os.write(stdin_fd, outbound)
+                        except (BlockingIOError, InterruptedError):
+                            continue
+                        except OSError as exc:
+                            raise NixEvalError(
+                                "failed to run nix-instantiate", code="nix_eval_failed"
+                            ) from exc
+                        if hello_out:
+                            hello_out = hello_out[sent:]
+                        else:
+                            pending = pending[sent:]
+                        if not hello_out and not (handshaken and pending):
+                            selector.unregister(stdin_fd)  # keep the pipe open as the control channel
+                            stdin_registered = False
+                    else:
+                        chunk = os.read(key.fd, 64 * 1024)
+                        if not chunk:
+                            eof = True
+                            continue
+                        frame.extend(chunk)
+                        if len(frame) > limit:
+                            raise NixEvalError(
+                                "nix-instantiate supervisor report exceeded its limit",
+                                code="nix_eval_failed",
+                            )
+                        if not handshaken:
+                            newline = frame.find(b"\n")
+                            if newline < 0 and len(frame) < len(hello) and hello.startswith(bytes(frame)):
+                                continue  # a proper prefix of the nonce so far
+                            if newline < 0 or bytes(frame[: newline + 1]) != hello:
+                                # Not the echo: identity is unproved, so fail at once. The line
+                                # is never kept or decoded (it could be a forged success frame).
+                                raise NixEvalError(
+                                    "supervisor handshake mismatch", code="nix_eval_failed"
+                                )
+                            del frame[: newline + 1]
+                            handshaken = True
+                            hello_out = hello_out[len(hello_out):]
+                            if pending and not stdin_registered:
+                                selector.register(stdin_fd, selectors.EVENT_WRITE, "stdin")
+                                stdin_registered = True
+                guard.check()
+            if not handshaken:  # the supervisor closed its report pipe without ever echoing
+                raise NixEvalError("supervisor handshake mismatch", code="nix_eval_failed")
+    finally:
+        try:
+            # The pidfd may signal only once the handshake proved the supervisor's identity.
+            _finish_supervisor(
+                proc, pidfd if handshaken else None,
+                config_delivered=handshaken and not pending,
+                grace=_SUPERVISOR_GRACE_SECONDS if handshaken else min(1.0, _SUPERVISOR_GRACE_SECONDS),
+            )
+        finally:
+            if pidfd is not None:
+                with suppress(OSError):
+                    os.close(pidfd)
+    return _decode_frame(bytes(frame), timeout)
 
 
 def eval_nix_file(
@@ -359,3 +954,7 @@ def eval_nix_file(
         raise NixEvalError(
             f"nix-instantiate did not return JSON: {exc}", code="nix_eval_invalid_json"
         ) from None
+
+
+if __name__ == "__main__" and sys.argv[1:] == [_SUPERVISOR_FLAG]:  # pragma: no cover - runs in the supervisor process
+    sys.exit(_supervisor_main())
