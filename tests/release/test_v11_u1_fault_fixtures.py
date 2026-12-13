@@ -14,6 +14,7 @@ Hermetic: ephemeral Ed25519 test keys, synthetic goals, a throwaway state dir an
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib.util
 import json
@@ -27,6 +28,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -420,14 +422,6 @@ class _Base(unittest.TestCase):
             env={**os.environ, "TENDCF_ALLOW_SIMULATED_ANCHOR": "1"},
         )
 
-    def _doctor_outcome(self) -> tuple[Any, ...]:
-        """`("ok"|"findings", count)` or `("refused", code)`; any other exception propagates and errors the test."""
-        try:
-            doc = self.env.doctor()
-        except _DV.DeviceValidateError as exc:
-            return ("refused", exc.code)
-        return (doc["status"], doc["finding_count"])
-
     def cli_refusal(self, code: str, *args: str) -> dict[str, Any]:
         """Run the CLI and require the exact structured refusal: exit 1, empty stdout, one JSON object on stderr."""
         res = self.cli(*args)
@@ -537,9 +531,26 @@ class TestFixture1ManagedLinksLedgerCorruption(_Base):
                 self.assertEqual(env.ledger(), self.pristine_ledger)
                 self.assert_clean()
 
-    # -- frdminc/tendcf#197 (G1): the CURRENT behavior is pinned by an ordinary test (exact outcome, exact
-    # immutability); the DESIRED behavior is a separate sentinel marked expectedFailure. A crash or a different
-    # refusal cannot hide inside the sentinel: the ordinary test then fails loudly and must be updated on purpose.
+    # -- frdminc/tendcf#197 (G1 truncated/mixed rows, G3 NUL in any column): fail closed, zero mutation.
+
+    def _assert_ledger_corrupt_everywhere(self, bad: bytes, *, expect_in_error: str | None = None) -> None:
+        """Plant `bad`; read-only doctor (API and CLI, `halt_status` integrity) and apply-user refuse `ledger_corrupt`."""
+        env = self.env
+        (env.state / "managed-links.tsv").write_bytes(bad)
+        before = env.snap()
+        hwm0 = self.hwm_bytes()
+        self.refused(env.doctor, "ledger_corrupt", snap=before)
+        self.refused(env.apply, "ledger_corrupt", snap=before)
+        err = self.cli_refusal("ledger_corrupt", "doctor", "--state-dir", os.fspath(env.state))
+        self.assertEqual(err.get("halt_status"), "integrity", err)
+        if expect_in_error is not None:
+            self.assertIn(expect_in_error, err["error"])
+        self.assert_unchanged(before, "after CLI doctor")
+        self.assertEqual(env.ledger(), bad)
+        self.assertEqual(self.hwm_bytes(), hwm0)
+        (env.state / "managed-links.tsv").write_bytes(self.pristine_ledger)
+        self.assert_clean()
+        self.assertEqual(env.snap(), self.pristine)
 
     def _truncated_row_ledger(self) -> bytes:
         torn = self.pristine_ledger[:-60]
@@ -548,24 +559,98 @@ class TestFixture1ManagedLinksLedgerCorruption(_Base):
         self.assertFalse(torn.endswith(b"\n"))
         return torn
 
-    def test_issue197_g1_truncated_final_ledger_row_is_currently_accepted_by_doctor_and_healed_by_apply_user(self) -> None:
+    def _rows(self) -> list[list[str]]:
+        return [r.split("\t") for r in self.pristine_ledger.decode("utf-8").splitlines()[1:]]
+
+    def test_issue197_g1_torn_final_row_without_trailing_newline_is_ledger_corrupt(self) -> None:
+        self._assert_ledger_corrupt_everywhere(self._truncated_row_ledger(), expect_in_error="truncated")
+        # Even a perfectly valid ledger that merely lacks its final newline is a torn write.
+        self._assert_ledger_corrupt_everywhere(self.pristine_ledger[:-1], expect_in_error="truncated")
+
+    def test_issue197_g1_mixed_or_short_rows_under_the_seven_column_header_are_ledger_corrupt(self) -> None:
+        head = self.pristine_ledger.decode("utf-8").splitlines()[0]
+        rows = self._rows()
+        self.assertGreaterEqual(len(rows), 2)
+        for r in rows:
+            self.assertEqual(len(r), 7)
+
+        def build(header: str, body: list[list[str]]) -> bytes:
+            return ("\n".join([header, *("\t".join(r) for r in body)]) + "\n").encode("utf-8")
+
+        # 6-column row (trailing newline present) inside the 7-column ledger: last row, then first row.
+        self._assert_ledger_corrupt_everywhere(build(head, [*rows[:-1], rows[-1][:6]]), expect_in_error="column")
+        self._assert_ledger_corrupt_everywhere(build(head, [rows[0][:6], *rows[1:]]), expect_in_error="column")
+        # Every row 6 columns while the header declares the 7-column schema: still corrupt.
+        self._assert_ledger_corrupt_everywhere(build(head, [r[:6] for r in rows]), expect_in_error="column")
+        # A 7-column header that appears only AFTER 6-column rows is corrupt too (post-loop check).
+        late = ("\n".join([*("\t".join(r[:6]) for r in rows), head]) + "\n").encode("utf-8")
+        self._assert_ledger_corrupt_everywhere(late, expect_in_error="7-column header")
+        # Mixed 6/7 columns with the header replaced by a comment: mixing alone is corrupt.
+        self._assert_ledger_corrupt_everywhere(
+            build("# tampered header", [rows[0][:6], *rows[1:]]), expect_in_error="mixes"
+        )
+
+    def test_issue197_g1_malformed_non_path_values_are_ledger_corrupt(self) -> None:
+        head = self.pristine_ledger.decode("utf-8").splitlines()[0]
+        rows = self._rows()
+        for idx, name in ((1, "domain"), (2, "tree_id"), (4, "relpath"), (5, "expected_target")):
+            for bad_value in ("",) + (("relative/target",) if name == "expected_target" else ("../up",) if name == "relpath" else ()):
+                with self.subTest(column=name, value=bad_value):
+                    row = list(rows[0])
+                    row[idx] = bad_value
+                    body = ("\n".join([head, "\t".join(row), *("\t".join(r) for r in rows[1:])]) + "\n").encode("utf-8")
+                    self._assert_ledger_corrupt_everywhere(body, expect_in_error="invalid row values")
+
+    def test_issue197_g1_genuine_legacy_six_column_ledger_is_still_accepted_and_rebuilt_by_apply_user(self) -> None:
         env = self.env
-        torn = self._truncated_row_ledger()
-        (env.state / "managed-links.tsv").write_bytes(torn)
+        rows = self._rows()
+        legacy = ("\n".join(["# tendcf-managed-links-v1 legacy", *("\t".join(r[:6]) for r in rows)]) + "\n").encode("utf-8")
+        (env.state / "managed-links.tsv").write_bytes(legacy)
         before = env.snap()
-        self.assertEqual(self._doctor_outcome(), ("ok", 0))  # CURRENT behavior (see #197)
+        doc = env.doctor()
+        self.assertEqual((doc["status"], doc["finding_count"]), ("ok", 0), doc)
         self.assert_unchanged(before, "by read-only doctor")
-        self.assertEqual(env.ledger(), torn)
         self.assertEqual(env.apply()["status"], "applied")
         self.assertEqual(env.ledger(), self.pristine_ledger)
         self.assert_clean()
 
-    @unittest.expectedFailure
-    def test_issue197_g1_sentinel_doctor_should_flag_or_refuse_truncated_final_ledger_row(self) -> None:
-        # Desired outcome once frdminc/tendcf#197 is fixed: a finding or a `ledger_corrupt` refusal. Expected to
-        # fail today ONLY because `_doctor_outcome()` is `("ok", 0)`; the ordinary test above pins that exactly.
-        (self.env.state / "managed-links.tsv").write_bytes(self._truncated_row_ledger())
-        self.assertIn(self._doctor_outcome(), (("findings", 1), ("refused", "ledger_corrupt")))
+    def test_issue197_g3_nul_in_any_non_path_column_comment_or_header_is_ledger_corrupt(self) -> None:
+        head = self.pristine_ledger.decode("utf-8").splitlines()[0]
+        rows = self._rows()
+        names = ("dest_path", "domain", "tree_id", "tree_sha256", "relpath", "expected_target", "owner")
+        for idx, name in enumerate(names):
+            for where in ("mid", "tail"):
+                with self.subTest(column=name, where=where):
+                    row = list(rows[0])
+                    row[idx] = row[idx][:1] + "\x00" + row[idx][1:] if where == "mid" else row[idx] + "\x00"
+                    body = ("\n".join([head, "\t".join(row), *("\t".join(r) for r in rows[1:])]) + "\n").encode("utf-8")
+                    self._assert_ledger_corrupt_everywhere(body, expect_in_error="NUL")
+        # A NUL inside the header or a comment line (previously skipped as a comment) is corrupt too.
+        self._assert_ledger_corrupt_everywhere(self.pristine_ledger.replace(b"managed-links-v1", b"managed\x00links-v1", 1), expect_in_error="NUL")
+        self._assert_ledger_corrupt_everywhere(self.pristine_ledger + b"# a comment\x00\n", expect_in_error="NUL")
+        # Other control characters in a column (CR, VT, NEL-as-UTF-8, U+2028) are corrupt as well.
+        for ch in ("\r", "\x0b", "\x85", "\u2028"):
+            with self.subTest(control=repr(ch)):
+                row = list(rows[0])
+                row[1] = row[1] + ch + "x"
+                body = ("\n".join([head, "\t".join(row), *("\t".join(r) for r in rows[1:])]) + "\n").encode("utf-8")
+                self._assert_ledger_corrupt_everywhere(body)
+
+    def test_issue197_g3_write_managed_links_ledger_rejects_nul_in_every_column(self) -> None:
+        env = self.env
+        before = env.snap()
+        base = dict(
+            dest_path="/d/x", domain="dotfiles", tree_id="t", tree_sha256="sha256:" + "0" * 64, relpath="a",
+            expected_target="/g/a", owner="u",
+        )
+        for col in base:
+            for ch in ("\x00", "\r", "\n", "\t", "\x85", "\u2028"):
+                with self.subTest(column=col, ch=repr(ch)):
+                    row = _S4._V11S4.ManagedLinkRow(**{**base, col: base[col] + ch})
+                    with self.assertRaises(_S4._V11S4.V11Stage4Error) as cm:
+                        _S4._V11S4.write_managed_links_ledger(env.state, [row])
+                    self.assertEqual(cm.exception.code, "ledger_corrupt")
+        self.assert_unchanged(before, "after rejected ledger writes")
 
 
 class TestFixture2BrokenOrRedirectedManagedSymlink(_Base):
@@ -825,52 +910,369 @@ class TestFixture4WrongFileOrDirectoryMode(_Base):
                     os.chmod(env.state, 0o700)
                 self.assert_clean()
 
-    # -- frdminc/tendcf#197 (G2): same ordinary-pin + narrow-sentinel structure as G1.
+    # -- frdminc/tendcf#197 (G2, operator ruling 2026-12-13): refuse any non-sticky group/world-writable destination
+    # parent (immediate parent or any walked ancestor); sticky shared directories (`01777`) stay allowed; never chmod.
 
-    def _parent_dir_outcomes(self, live_mode: int) -> tuple[Any, ...]:
-        """(doctor outcome, apply-user outcome) with the managed file's parent directory at `live_mode`."""
+    def _planted(self, rel: str) -> str:
+        return os.fspath(self.env.home / rel) if rel else os.fspath(self.env.home)
+
+    def _assert_unsafe_parent(self, plant: dict[str, int], *, expect_paths: set[str] | None = None) -> None:
         env = self.env
-        parent = os.path.dirname(env.file_path)
-
-        def parent_mode() -> int:
-            return stat.S_IMODE(os.stat(parent).st_mode)
-
-        os.chmod(parent, live_mode)
+        original = {p: stat.S_IMODE(os.stat(p).st_mode) for p in plant}
+        for p, m in plant.items():
+            os.chmod(p, m)
         try:
             planted = env.snap()
-            self.assertEqual(parent_mode(), live_mode)
-            outcomes: list[Any] = [self._doctor_outcome()]
-            # Read-only doctor must leave the planted fault (and everything else) exactly as planted, so that
-            # `apply-user` below genuinely runs against the group/world-writable parent.
-            self.assert_unchanged(planted, "by read-only doctor with the writable parent planted")
-            self.assertEqual(parent_mode(), live_mode, "doctor must not repair the parent mode")
-            try:
-                outcomes.append(("applied" if env.apply()["status"] == "applied" else "other",))
-            except _DV.DeviceValidateError as exc:
-                outcomes.append(("refused", exc.code))
-            self.assertEqual(parent_mode(), live_mode, "apply-user's observed outcome is for the planted mode")
-            return tuple(outcomes)
+            doc = env.doctor()
+            self.assertEqual(doc["status"], "findings", doc)
+            self.assertEqual(doc["halt_status"], "integrity", doc)
+            self.assertEqual(codes(doc), {"unsafe_parent_mode"}, doc)
+            if expect_paths is not None:
+                self.assertEqual({f["path"] for f in doc["findings"]} >= expect_paths, True, doc)
+            self.assert_unchanged(planted, "by read-only doctor with the unsafe parent planted")
+            res = self.cli("doctor", "--state-dir", os.fspath(env.state))
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertEqual(json.loads(res.stdout)["halt_status"], "integrity")
+            self.assert_unchanged(planted, "by CLI doctor with the unsafe parent planted")
+            self.refused(env.apply, "unsafe_parent_mode", snap=planted)
+            for p, m in plant.items():
+                self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), m, f"{p} mode must never be repaired")
+            self.assertEqual(env.ledger(), self.pristine_ledger)
         finally:
-            os.chmod(parent, 0o755)
+            for p, m in original.items():
+                os.chmod(p, m)
+        self.assert_clean()
+        self.assertEqual(env.snap(), self.pristine)
 
-    def test_issue197_g2_writable_destination_parent_dir_is_currently_accepted_by_doctor_and_apply_user(self) -> None:
-        env = self.env
-        for live_mode in (0o777, 0o775):
+    def test_issue197_g2_non_sticky_writable_immediate_parent_is_flagged_and_refused_without_chmod(self) -> None:
+        parent = os.path.dirname(self.env.file_path)
+        for live_mode in (0o777, 0o775, 0o757, 0o722):
             with self.subTest(parent_mode=oct(live_mode)):
-                # CURRENT behavior (see #197): doctor ok with 0 findings AND apply-user applies; nothing else moves.
-                self.assertEqual(self._parent_dir_outcomes(live_mode), (("ok", 0), ("applied",)))
-                self.assertEqual(Path(env.file_path).read_bytes(), FILE_V1)
-                self.assertEqual(stat.S_IMODE(os.stat(env.file_path).st_mode), 0o755)
-                self.assert_clean()
-                self.assertEqual(content_view(env.snap(), env.home), content_view(self.pristine, env.home))
+                self._assert_unsafe_parent({parent: live_mode}, expect_paths={self.env.file_path})
 
-    @unittest.expectedFailure
-    def test_issue197_g2_sentinel_writable_destination_parent_dir_should_be_flagged_and_refused(self) -> None:
-        # Desired outcome once frdminc/tendcf#197 rules on the policy: doctor flags it AND apply-user refuses.
-        # Expected to fail today ONLY because the observed pair is (("ok", 0), ("applied",)), pinned above.
-        doctor_outcome, apply_outcome = self._parent_dir_outcomes(0o777)
-        self.assertEqual(doctor_outcome[0], "findings")
-        self.assertEqual(apply_outcome[0], "refused")
+    def test_issue197_g2_non_sticky_writable_intermediate_ancestor_is_flagged_and_refused_without_chmod(self) -> None:
+        env = self.env
+        for rel in (".local/libexec", ".local", ""):
+            for live_mode in (0o777, 0o775):
+                with self.subTest(ancestor=rel or "<home>", mode=oct(live_mode)):
+                    self._assert_unsafe_parent({self._planted(rel): live_mode}, expect_paths={env.file_path})
+
+    def test_issue197_g2_symlink_parent_and_multiple_unsafe_parents_report_every_finding(self) -> None:
+        env = self.env
+        file_parent = os.path.dirname(env.file_path)
+        link_parent = os.path.dirname(env.steps_path)
+        self._assert_unsafe_parent({link_parent: 0o775}, expect_paths={env.steps_path})
+        self._assert_unsafe_parent(
+            {file_parent: 0o777, link_parent: 0o775}, expect_paths={env.file_path, env.steps_path}
+        )
+
+    def test_issue197_g2_sticky_shared_parent_or_ancestor_is_still_allowed(self) -> None:
+        env = self.env
+        for rel, extra in ((".local/libexec/ade", 0o1777), (".local/libexec/ade", 0o1775), (".local/libexec", 0o1777), (".local", 0o1777)):
+            path = self._planted(rel)
+            original = stat.S_IMODE(os.stat(path).st_mode)
+            with self.subTest(path=rel, mode=oct(extra)):
+                os.chmod(path, extra)
+                try:
+                    self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), extra)
+                    planted = env.snap()
+                    doc = env.doctor()
+                    self.assertEqual((doc["status"], doc["finding_count"]), ("ok", 0), doc)
+                    self.assert_unchanged(planted, "by read-only doctor")
+                    self.assertEqual(env.apply()["status"], "applied")
+                    self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), extra, "apply-user must not chmod the parent")
+                    self.assertEqual(Path(env.file_path).read_bytes(), FILE_V1)
+                finally:
+                    os.chmod(path, original)
+                self.assert_clean()
+
+
+class TestIssue197Round2ParentPreflightAndDerivedPaths(_Base):
+    """#197 round 2: derived `expected_target` length, `/` descriptor mode, apply-user preflight, `parent_mode`."""
+
+    def test_issue197_p1_derived_expected_target_over_1024_chars_round_trips_through_ledger_doctor_and_apply_user(self) -> None:
+        # The goal projection caps a *propose-time* generation symlink target at 1,024 chars, but the ledger row's
+        # `expected_target` is derived again at apply time from the (possibly realpath-longer) generations root, so a row
+        # above 1,024 chars must still round-trip through the reader and writer instead of becoming `ledger_corrupt`.
+        env = self.env
+        rows = _S4._V11S4.read_managed_links_ledger(env.state)
+        self.assertEqual(len(rows), 2)
+        long_rel = "/".join(["seg" + "x" * 12] * 62)  # 62 short segments, ~990 chars, valid relpath
+        self.assertTrue(_S4._V11S4._V11C.is_valid_rel_path(long_rel), len(long_rel))
+        long_target = env.gen_link_target(env.tsha1, long_rel)
+        self.assertGreater(len(long_target), 1024)
+        stale_dir = env.home / ".claude" / "stale"
+        stale_dir.mkdir(mode=0o755)
+        os.chmod(stale_dir, 0o755)
+        stale = _S4._V11S4.ManagedLinkRow(
+            os.fspath(stale_dir / "old-link"), "dotfiles", TREE, env.tsha1, long_rel, long_target, rows[0].owner
+        )
+        _S4._V11S4.write_managed_links_ledger(env.state, [*rows, stale])  # writer accepts it
+        os.chmod(env.state / "managed-links.tsv", 0o600)
+        self.assertEqual(_S4._V11S4.read_managed_links_ledger(env.state), sorted([*rows, stale], key=lambda r: r.dest_path))
+        planted_ledger = env.ledger()
+        before = env.snap()
+        doc = env.doctor()  # must not refuse `ledger_corrupt`; the stale row is merely an orphan finding
+        self.assertEqual(env.snap(), before)
+        self.assertNotIn("ledger_corrupt", codes(doc), doc)
+        self.assertEqual(env.ledger(), planted_ledger)
+        self.assertEqual(env.apply()["status"], "applied")  # ... and apply-user converges over it
+        doc = env.doctor()
+        self.assertEqual((doc["status"], doc["finding_count"]), ("ok", 0), doc)
+
+    def test_issue197_p1_derived_path_helper_bounds_and_shape(self) -> None:
+        ok = _S4._V11S4._is_valid_derived_abs_path
+        limit = _S4._V11S4.MAX_DERIVED_PATH_BYTES
+        self.assertGreaterEqual(limit, 4096)
+        self.assertTrue(ok("/" + "a" * 1500))
+        self.assertTrue(ok("/" + "a" * (limit - 1)))
+        self.assertFalse(ok("/" + "a" * limit))
+        for bad in ("", "/", "rel/x", "/a//b", "/a/./b", "/a/../b", "/a/b/", "/a\x00b", "/a\nb", "/a\tb", "/a\x7fb", None, 5):
+            with self.subTest(bad=bad):
+                self.assertFalse(ok(bad))
+        # Contract Unicode repertoire and strict UTF-8 are retained (only the 1,024-char input cap is relaxed).
+        self.assertTrue(ok("/g/caf\u00e9/" + "a" * 1500))
+        for bad in ("/g/\uffff", "/g/\ufffe", "/g/\ud800", "/g/a\udfffb", "/g/\u2028x", "/g/\x85x"):
+            with self.subTest(bad=repr(bad)):
+                self.assertFalse(ok(bad))
+        row = _S4._V11S4.ManagedLinkRow("/d/x", "dotfiles", "t", "sha256:" + "0" * 64, "a", "/g/" + "a" * limit, "u")
+        with self.assertRaises(_S4._V11S4.V11Stage4Error) as cm:
+            _S4._V11S4.write_managed_links_ledger(self.env.state, [row])
+        self.assertEqual(cm.exception.code, "ledger_corrupt")
+
+    def _refused_with_snapshot(self, expect_code: str) -> None:
+        before = self.env.snap()
+        self.refused(self.env.apply, expect_code, snap=before)
+        self.assertEqual(self.env.snap(), before)
+        self.assertEqual(self.env.ledger(), self.pristine_ledger)
+
+    def test_issue197_p3_earlier_repair_is_not_applied_when_a_later_symlink_parent_is_unsafe(self) -> None:
+        env = self.env
+        link_parent = os.path.dirname(env.steps_path)
+        os.unlink(env.file_path)  # an earlier entry (files sort before symlinks) that apply-user would repair
+        os.chmod(link_parent, 0o777)
+        try:
+            self._refused_with_snapshot("unsafe_parent_mode")
+            self.assertFalse(os.path.lexists(env.file_path), "the earlier file must NOT have been re-created")
+            self.assertEqual(stat.S_IMODE(os.stat(link_parent).st_mode), 0o777)
+        finally:
+            os.chmod(link_parent, 0o755)
+        # Owner fixes the parent: now apply-user repairs everything.
+        self.assertEqual(env.apply()["status"], "applied")
+        self.assertEqual(Path(env.file_path).read_bytes(), FILE_V1)
+        self.assert_clean()
+
+    def test_issue197_p3_earlier_repair_is_not_applied_when_a_stale_ledger_sweep_parent_is_unsafe(self) -> None:
+        env = self.env
+        stale_parent = env.home / ".claude" / "stale"
+        stale_parent.mkdir(mode=0o755)
+        os.chmod(stale_parent, 0o755)
+        rows = _S4._V11S4.read_managed_links_ledger(env.state)
+        stale = _S4._V11S4.ManagedLinkRow(
+            os.fspath(stale_parent / "old-link"), "dotfiles", TREE, env.tsha1, STEPS_RELPATH,
+            env.gen_link_target(env.tsha1, STEPS_RELPATH), rows[0].owner,
+        )
+        _S4._V11S4.write_managed_links_ledger(env.state, [*rows, stale])
+        os.chmod(env.state / "managed-links.tsv", 0o600)
+        stale_ledger = env.ledger()
+        os.unlink(env.file_path)
+        os.chmod(stale_parent, 0o777)
+        try:
+            before = env.snap()
+            self.refused(env.apply, "unsafe_parent_mode", snap=before)
+            self.assertEqual(env.snap(), before)
+            self.assertEqual(env.ledger(), stale_ledger)
+            self.assertFalse(os.path.lexists(env.file_path))
+        finally:
+            os.chmod(stale_parent, 0o755)
+
+    def test_issue197_r3_p2_unicode_repertoire_and_surrogates_are_rejected_by_ledger_writer_and_reader(self) -> None:
+        env = self.env
+        rows = _S4._V11S4.read_managed_links_ledger(env.state)
+        before = env.snap()
+        for name, bad in (("U+FFFF", "\uffff"), ("U+FFFE", "\ufffe"), ("lone surrogate", "\ud800")):
+            with self.subTest(writer=name):
+                row = _S4._V11S4.ManagedLinkRow(
+                    rows[0].dest_path, rows[0].domain, rows[0].tree_id, rows[0].tree_sha256, rows[0].relpath,
+                    rows[0].expected_target + bad, rows[0].owner,
+                )
+                with self.assertRaises(_S4._V11S4.V11Stage4Error) as cm:
+                    _S4._V11S4.write_managed_links_ledger(env.state, [row])
+                self.assertEqual(cm.exception.code, "ledger_corrupt")
+        self.assert_unchanged(before, "after rejected ledger writes")
+        # Reader: U+FFFF (valid UTF-8 on disk) in expected_target is `ledger_corrupt` for doctor and apply-user.
+        lines = self.pristine_ledger.decode("utf-8").splitlines()
+        cols = lines[1].split("\t")
+        cols[5] += "\uffff"
+        bad_ledger = ("\n".join([lines[0], "\t".join(cols), *lines[2:]]) + "\n").encode("utf-8")
+        (env.state / "managed-links.tsv").write_bytes(bad_ledger)
+        planted = env.snap()
+        self.refused(env.doctor, "ledger_corrupt", snap=planted)
+        self.refused(env.apply, "ledger_corrupt", snap=planted)
+        (env.state / "managed-links.tsv").write_bytes(self.pristine_ledger)
+        self.assert_clean()
+
+    @staticmethod
+    def _inside_preflight() -> bool:
+        frame = sys._getframe(2)
+        while frame is not None:
+            if frame.f_code.co_name.startswith("_preflight_"):
+                return True
+            frame = frame.f_back
+        return False
+
+    def _one_shot_eio(self, target: str, matcher: Any) -> dict[str, int]:
+        """Patch `os.<target>` so the FIRST call made from a `_preflight_*` function that matches raises a transient EIO."""
+        real = getattr(os, target)
+        state = {"fired": 0}
+
+        def wrapper(*a: Any, **k: Any) -> Any:
+            if not state["fired"] and matcher(*a, **k) and self._inside_preflight():
+                state["fired"] = 1
+                raise OSError(errno.EIO, "transient I/O error")
+            return real(*a, **k)
+
+        patcher = mock.patch.object(os, target, wrapper)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return state
+
+    def test_issue197_r3_p2_transient_eio_opening_a_later_parent_fails_closed_before_any_mutation(self) -> None:
+        env = self.env
+        os.unlink(env.file_path)  # an earlier entry that apply-user would repair
+        planted = env.snap()
+        state = self._one_shot_eio("open", lambda *a, **k: a and a[0] == "skills" and k.get("dir_fd") is not None)
+        exc = self.refused(env.apply, "io_error", snap=planted)
+        self.assertEqual(state["fired"], 1)
+        self.assertIn("preflight", str(exc))
+        self.assertFalse(os.path.lexists(env.file_path), "the earlier file must NOT have been repaired")
+        self.assertEqual(env.ledger(), self.pristine_ledger)
+        # The failure was transient: the next apply-user converges.
+        self.assertEqual(env.apply()["status"], "applied")
+        self.assertEqual(Path(env.file_path).read_bytes(), FILE_V1)
+        self.assert_clean()
+
+    def test_issue197_r3_p2_transient_eio_listing_the_claims_directory_fails_closed_before_any_mutation(self) -> None:
+        env = self.env
+        claims = env.state / "claims"
+        claims.mkdir(mode=0o700)
+        os.chmod(claims, 0o700)
+        os.unlink(env.file_path)
+        planted = env.snap()
+        state = self._one_shot_eio("listdir", lambda *a, **k: bool(a) and isinstance(a[0], int))
+        exc = self.refused(env.apply, "io_error", snap=planted)
+        self.assertEqual(state["fired"], 1)
+        self.assertIn("claims", str(exc))
+        self.assertFalse(os.path.lexists(env.file_path))
+        self.assertEqual(env.apply()["status"], "applied")
+        self.assert_clean()
+
+    def test_issue197_r4_transient_eio_inspecting_claim_meta_json_fails_closed_without_touching_an_earlier_empty_slot(self) -> None:
+        env = self.env
+        claims = env.state / "claims"
+        claims.mkdir(mode=0o700)
+        empty_slot = claims / "claim-0-empty"  # sorts first: reconciliation would remove it
+        empty_slot.mkdir(mode=0o700)
+        slot = claims / "claim-1-valid"
+        slot.mkdir(mode=0o700)
+        (slot / "entry").write_bytes(FILE_V1)
+        os.chmod(slot / "entry", 0o755)
+        est = os.lstat(slot / "entry")
+        meta = {
+            "schema_version": 2, "dest_path": env.file_path, "expected_kind": "reg", "removal_intent": "tombstone_file",
+            "domain": "dotfiles", "expected_dev": est.st_dev, "expected_ino": est.st_ino, "owner": _S4.CUR_USER,
+            "expected_target": None, "allow_privileged": True,
+        }
+        (slot / "meta.json").write_bytes(json.dumps(meta).encode("utf-8"))
+        os.chmod(slot / "meta.json", 0o600)
+        os.unlink(env.file_path)  # the pending repair
+        planted = env.snap()
+        state = self._one_shot_eio("lstat", lambda *a, **k: bool(a) and a[0] == "meta.json" and k.get("dir_fd") is not None)
+        exc = self.refused(env.apply, "io_error", snap=planted)
+        self.assertEqual(state["fired"], 1)
+        self.assertIn("claim slot file", str(exc))
+        self.assertTrue(empty_slot.is_dir(), "the earlier empty claim slot must NOT have been recovered")
+        self.assertTrue((slot / "entry").exists() and (slot / "meta.json").exists())
+        self.assertFalse(os.path.lexists(env.file_path), "the pending file repair must NOT have happened")
+        # The fault was transient: the next apply-user reconciles the slots and converges.
+        self.assertEqual(env.apply()["status"], "applied")
+        self.assertFalse(empty_slot.exists())
+        self.assertEqual(Path(env.file_path).read_bytes(), FILE_V1)
+        self.assert_clean()
+
+    def test_issue197_r3_p2_absent_claims_directory_and_missing_parents_still_proceed(self) -> None:
+        env = self.env
+        self.assertFalse(os.path.lexists(env.state / "claims"))
+        os.unlink(env.file_path)
+        self.assertEqual(env.apply()["status"], "applied")
+        self.assert_clean()
+
+    def _call_with_fake_root_mode(self, fake_mode: int, dest: str, **kw: Any) -> None:
+        """Run `open_parent_nofollow_verified` with ONLY the initial `/` descriptor's `fstat` mode faked (never chmods `/`)."""
+        real_open, real_fstat, real_close = os.open, os.fstat, os.close
+        root_fds: set[int] = set()
+
+        def fake_open(path: Any, *a: Any, **k: Any) -> int:
+            fd = real_open(path, *a, **k)
+            if path == "/" and k.get("dir_fd") is None:
+                root_fds.add(fd)
+            return fd
+
+        def fake_fstat(fd: int) -> os.stat_result:
+            st = real_fstat(fd)
+            if fd in root_fds:
+                return os.stat_result((fake_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, st.st_size, 0, 0, 0))
+            return st
+
+        def fake_close(fd: int) -> None:
+            root_fds.discard(fd)
+            real_close(fd)
+
+        with mock.patch.object(os, "open", fake_open), mock.patch.object(os, "fstat", fake_fstat), mock.patch.object(
+            os, "close", fake_close
+        ), mock.patch.object(os, "mkdir") as mkdir:
+            try:
+                handle = _S4._V11S4.open_parent_nofollow_verified(dest, state_dir=Path(self._td.name) / "no-state", **kw)
+            except BaseException:
+                self.assertEqual(mkdir.call_count, 0, "nothing may be created before the `/` check refuses")
+                raise
+            else:
+                real_close(handle.dir_fd)
+
+    def test_issue197_p2_initial_root_descriptor_mode_is_checked_for_direct_child_and_deeper_paths(self) -> None:
+        fds_before = sorted(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else None
+        for dest in ("/direct-child", "/a/b/c"):
+            for create in (False, True):
+                for fake in (0o40777, 0o40775, 0o40722):
+                    with self.subTest(dest=dest, create=create, mode=oct(fake)):
+                        with self.assertRaises(_S4._V11S4.V11Stage4Error) as cm:
+                            self._call_with_fake_root_mode(fake, dest, create_missing_parents=create)
+                        self.assertEqual(cm.exception.code, "unsafe_parent_mode")
+                        self.assertIn("parent directory /", str(cm.exception))
+        if fds_before is not None:
+            self.assertEqual(sorted(os.listdir("/proc/self/fd")), fds_before, "descriptor leaked on refusal")
+
+    def test_issue197_p2_sticky_or_ordinary_root_descriptor_is_not_refused_by_the_mode_check(self) -> None:
+        for fake in (0o41777, 0o40755, 0o40700):
+            with self.subTest(mode=oct(fake)):
+                with self.assertRaises(_S4._V11S4.V11Stage4Error) as cm:
+                    self._call_with_fake_root_mode(fake, "/no-such-top-level-dir-197/leaf")
+                self.assertEqual(cm.exception.code, "missing_parent")
+
+    def test_issue197_polish_unsafe_parent_mode_argument_is_refused_before_creating_anything(self) -> None:
+        for bad in (0o777, 0o775, 0o757):
+            with self.subTest(parent_mode=oct(bad)), mock.patch.object(os, "mkdir") as mkdir:
+                with self.assertRaises(_S4._V11S4.V11Stage4Error) as cm:
+                    _S4._V11S4.open_parent_nofollow_verified(
+                        os.fspath(self.env.home / "new-a" / "new-b" / "leaf"),
+                        state_dir=self.env.state,
+                        create_missing_parents=True,
+                        parent_mode=bad,
+                    )
+                self.assertEqual(cm.exception.code, "unsafe_parent_mode")
+                self.assertEqual(mkdir.call_count, 0)
+        self.assertFalse(os.path.lexists(self.env.home / "new-a"))
+        self.assert_unchanged(self.pristine)
 
 
 class TestFixture5StagingDigestMismatch(_Base):
