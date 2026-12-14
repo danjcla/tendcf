@@ -2078,6 +2078,36 @@ def _extract_declared_dest_norm_keys(goal_doc: Mapping[str, Any] | None) -> set[
     return out
 
 
+def _hunk_side_is_renderable(side: Any, scope: str) -> bool:
+    """A hunk side is a Mapping entry whose `present` state names a real `sha256` (file: `content.blob.sha256`; tree: `sha256`)."""
+    if not isinstance(side, Mapping):
+        return False
+    if side.get("state") != "present":
+        return True
+    if scope == "file":
+        content = side.get("content")
+        blob = content.get("blob") if isinstance(content, Mapping) else None
+        sha = blob.get("sha256") if isinstance(blob, Mapping) else None
+    else:
+        sha = side.get("sha256")
+    return isinstance(sha, str) and bool(sha)
+
+
+def _hunk_leaf_is_renderable(hunk: Any, scope: str) -> bool:
+    """One authoritative-diff leaf: `{"new": e}` (add), `{"old": e}` (remove) or `{"old": e1, "new": e2}` (change).
+
+    An absent side is the ABSENT KEY (explicit `None` is also tolerated for the other side of an add/remove), but at least
+    one side must be a real entry and every supplied non-`None` side must be a well-formed entry; anything else (`{}`,
+    `{"old": None}`, `{"new": "bad"}`, `{"old": None, "new": None}`) is non-renderable and can never read as "unchanged".
+    """
+    if not isinstance(hunk, Mapping) or not ("old" in hunk or "new" in hunk):
+        return False
+    sides = [hunk[k] for k in ("old", "new") if k in hunk]
+    if all(s is None for s in sides):
+        return False
+    return all(s is None or _hunk_side_is_renderable(s, scope) for s in sides)
+
+
 def render_v11_briefing_annotations(
     state_dir: Path,
     *,
@@ -2133,11 +2163,14 @@ def render_v11_briefing_annotations(
                     display_gaps.append((_V11C.GAP_ENTRY_NON_RENDERABLE, gap_scope, 1))
                     continue
                 for ident, hunk in sorted(bucket.items()):
-                    if isinstance(hunk, Mapping) and ("old" in hunk or "new" in hunk):
+                    if _hunk_leaf_is_renderable(hunk, gap_scope):
                         target_list.append((dom_name, ident, hunk.get("old"), hunk.get("new")))
                     else:
                         display_gaps.append((_V11C.GAP_ENTRY_NON_RENDERABLE, gap_scope, 1))
-    else:
+    elif baseline_goal is None:
+        # FIRST ADOPTION (no baseline): every proposed entry is new, so inventory them all. An UPDATE (a baseline exists) whose
+        # authoritative diff carries no hunks (coverage-only changes) has no entry changes: it never re-inventories the
+        # retained, unchanged files and trees.
         for dom_name in sorted(prop_domains.keys()):
             if dom_name == "device-trust":
                 continue

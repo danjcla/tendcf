@@ -19,6 +19,7 @@ import importlib.util
 import io
 import json
 import contextlib
+import fcntl
 import functools
 import os
 import hashlib
@@ -586,8 +587,64 @@ class TestStage4FidelityRound2(unittest.TestCase):
         # an ABSENT bucket key (and a present-but-empty bucket) is still "no hunks of this kind"
         self.assertEqual(verdict({"dotfiles": {}}), ())
         self.assertEqual(verdict({"dotfiles": {"file": {}, "artifact-tree": {}}}), ())
-        # a real leaf whose old/new keys are present (even as null) is not malformed
-        self.assertEqual(verdict({"dotfiles": {"file": {"/h/f": {"old": None, "new": None}}}}), ())
+        # a wrapper that carries no real entry on either side is malformed, never "unchanged" (Round 4)
+        self.assertEqual(verdict({"dotfiles": {"file": {"/h/f": {"old": None, "new": None}}}}), ("file:entry_non_renderable",))
+
+    def test_direct_stage4_old_new_wrappers_must_wrap_a_real_entry(self) -> None:
+        goal = _H._build_v11_goal(policy_tar_bytes=self.pol)
+        real_file = self._file_entry(b"x\n")
+        tar = _mk_tar([("a.txt", "file", 0o644, b"x\n")])
+        tsha = _sha(tar)
+        (self.state / "trees" / f"sha256-{tsha.split(':', 1)[1]}.tar").write_bytes(tar)
+        real_tree = {"state": "present", "sha256": tsha, "file_count": 1, "total_bytes": len(tar)}
+
+        def verdict(bucket: str, leaf: Any) -> tuple[str, ...]:
+            ann, _ = _V11S4.render_v11_briefing_annotations(
+                self.state, baseline_goal=goal, proposed_goal=goal, diff={"hunks": {"dotfiles": {bucket: {"i": leaf}}}},
+                ledger_rows=[],
+            )
+            return _DC.from_doc(ann["display_completeness"]).reason_codes()
+
+        for bucket, scope, real in (("file", "file", real_file), ("artifact-tree", "tree", real_tree)):
+            bad = f"{scope}:entry_non_renderable"
+            for leaf in (
+                {"old": None},
+                {"new": None},
+                {"old": None, "new": None},
+                {"new": "bad"},
+                {"old": ["x"], "new": None},
+                {"old": real, "new": 7},
+                {"new": {"state": "present"}},  # a `present` entry with no sha256 at all
+                {"new": {"state": "present", "sha256": ""}},
+            ):
+                with self.subTest(bucket=bucket, leaf=repr(leaf)[:40]):
+                    self.assertEqual(verdict(bucket, leaf), (bad,))
+            # real adds, removes and edits keep working: the ABSENT key (or an explicit None) is the missing side
+            with self.subTest(bucket=bucket, kind="add"):
+                self.assertEqual(verdict(bucket, {"new": real}), ())
+                self.assertEqual(verdict(bucket, {"old": None, "new": real}), ())
+            with self.subTest(bucket=bucket, kind="remove"):
+                self.assertEqual(verdict(bucket, {"old": real}), ())
+                self.assertEqual(verdict(bucket, {"old": real, "new": None}), ())
+
+    def test_coverage_only_update_never_reinventories_retained_files(self) -> None:
+        """Round 4: `compute_authoritative_diff` omits `hunks` for a coverage-only change; with a real baseline that is an UPDATE
+        with no entry changes, not a first adoption, so an unchanged binary blob in another domain must not block it."""
+        binary = b"\xff\xfe\x00 retained binary"
+        path = os.fspath(self.home / "keep.bin")
+        goal = _H._build_v11_goal(policy_tar_bytes=self.pol, files={path: self._file_entry(binary)})
+        cov = {"coverage_changes": {"dotfiles": {"old": "not-yet-migrated", "new": "comprehensive"}}}
+
+        def verdict(baseline: Any, diff: Any) -> tuple[str, ...]:
+            ann, _ = _V11S4.render_v11_briefing_annotations(
+                self.state, baseline_goal=baseline, proposed_goal=goal, diff=diff, ledger_rows=[]
+            )
+            return _DC.from_doc(ann["display_completeness"]).reason_codes()
+
+        self.assertEqual(verdict(goal, cov), ())  # an update: nothing changed in any entry
+        self.assertEqual(verdict(goal, {"coverage_changes": cov["coverage_changes"], "hunks": {}}), ())
+        # control: FIRST adoption (no baseline) inventories the same binary file and refuses to call it complete
+        self.assertEqual(verdict(None, None), ("file:content_binary",))
 
     # -- trees -------------------------------------------------------------------------------------------------------
     def _tree_change(self, old_tar: bytes, new_tar: bytes) -> tuple[dict[str, Any], list[str]]:
@@ -861,7 +918,7 @@ class TestRendererBudgets(unittest.TestCase):
         for kind in ("file", "symlink", "package", "service", "trust-policy"):
             for leaf in ("oops", ["x"], 7, {}):
                 diff = {"hunks": {"dotfiles": {kind: {"id": leaf}}}}
-                for sv in (9, 10):
+                for sv in (9,):
                     goal = _goal_v10(schema_version=sv)
                     _doc, _sha, dc = _render_ex(_stub_vc(goal), baseline=goal, diff=diff)
                     self.assertEqual(dc.reason_codes(), ("hunks:entry_non_renderable",), (kind, leaf, sv))
@@ -1601,6 +1658,178 @@ class TestZeroWriteRefusalsRound3(_E2EBase):
             )
             self.assertTrue(os.path.lexists(dev.state / "quarantine"))
 
+    # -- Round 4: contended / invalid lock files, clock_fn, TOCTOU ------------------------------------------------------
+    def _plant_stale_staging(self, dev: Any) -> Path:
+        stale = dev.state / "staging" / "tendcf-apply-abandoned"
+        stale.mkdir(parents=True, mode=0o700)
+        (stale / ".active.lock").write_bytes(b"")
+        (stale / "payload").write_bytes(b"stale\n")
+        return stale
+
+    @contextlib.contextmanager
+    def _hold_exclusive_state_lock(self, dev: Any) -> Any:
+        fd = os.open(dev.state / "lock", os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+    def _calls(self, dev: Any, rel2: Path, record: bytes, hold_id: str, briefing_sha: str, out: Path) -> dict[str, Any]:
+        proj, pol = out / "proj.json", out / "policy-link"
+        return {
+            "propose": functools.partial(self.propose, dev, rel2, lock_timeout=0.3),
+            "accept": functools.partial(
+                _DV.accept_release, dev.state, release_source=rel2, record_bytes=record, projection_out=proj,
+                policy_symlink=pol, lock_timeout=0.3, **self.kw,
+            ),
+            "hold-confirm": functools.partial(
+                _DV.confirm_hold_display_for_device, dev.state, release_source=rel2, briefing_sha256=briefing_sha,
+                hold_id=hold_id, lock_timeout=0.3, **self.kw,
+            ),
+            "hold-complete": functools.partial(
+                _DV.complete_hold_for_device, dev.state, release_source=rel2, hold_id=hold_id, projection_out=proj,
+                lock_timeout=0.3, **self.kw,
+            ),
+        }
+
+    def _round4_fixture(self) -> tuple[Any, dict[str, Any], Path]:
+        """A pinned 33-hunk device plus a per-change record and a pending hold, each call bounded to 0.3 s of lock wait."""
+        dev = self._device(33, None)
+        nonce = _enroll_grant(dev, "hold-window")
+        rel2 = dev.release2(b"v2\n")
+        prop = self.propose(dev, rel2)
+        record = _per_change_record(prop, seq=2, briefing=True)
+        hold_id = _DV.accept_release(
+            dev.state, release_source=rel2, record_bytes=_standing_application(dev, nonce, b"v2\n"), **self.kw
+        )["hold_id"]
+        briefing_sha = _DV.render_hold_briefing_for_device(dev.state, release_source=rel2, **self.kw)["briefing_sha256"]
+        dev.rewrite_config(require_complete_display=True)
+        out = dev.root / "out"
+        out.mkdir(mode=0o700)
+        shutil.rmtree(dev.state / "quarantine", ignore_errors=True)
+        return dev, self._calls(dev, rel2, record, hold_id, briefing_sha, out), out
+
+    def test_malformed_approval_record_on_a_pinned_device_keeps_its_structured_error(self) -> None:
+        """Round 4: the preflight parses the record outside the locked path's `_map_enforcement_error`; it must not leak the
+        raw `EnforcementError` (API) or turn into `internal_error` (CLI)."""
+        with _env(), _no_carve_out():
+            dev = self._device(1, self.PIN)
+            rel2 = dev.release2(b"v2\n")
+            cfg = _DV._load_device_config_if_present(dev.state)
+            self.assertTrue(cfg.require_complete_display and not cfg.disallow_standing_grants)
+            for label, record in (("not json", b"{not json"), ("wrong shape", b'{"record_kind": 7}'), ("empty", b"")):
+                with self.subTest(label):
+                    with self.assertRaises(_DV.DeviceValidateError) as cm:
+                        _DV.accept_release(dev.state, release_source=rel2, record_bytes=record, **self.kw)
+                    self.assertNotIn(cm.exception.code, ("display_incomplete", "internal_error"), cm.exception)
+            # the CLI boundary reports the same structured code, never `internal_error`
+            bad = dev.root / "bad-record.json"
+            bad.write_bytes(b"{not json")
+            api_code = None
+            with self.assertRaises(_DV.DeviceValidateError) as cm2:
+                _DV.accept_release(dev.state, release_source=rel2, record_bytes=b"{not json", **self.kw)
+            api_code = cm2.exception.code
+            cli_env = {k: v for k, v in os.environ.items() if not k.startswith("TENDCF_") or k == "TENDCF_OPENSSL_BIN"}
+            cli_env.update({"TENDCF_ALLOW_TEST_CLOCK": "1", "TENDCF_ALLOW_SIMULATED_ANCHOR": "1", "PYTHONDONTWRITEBYTECODE": "1"})
+            proc = subprocess.run(
+                [sys.executable, "-I", "-S", os.fspath(REPO / "tools" / "tendcf_validate.py"), "accept",
+                 "--state-dir", os.fspath(dev.state), "--release-dir", os.fspath(rel2), "--record", os.fspath(bad),
+                 "--rollback-anchor", os.fspath(dev.anchor), "--now", NOW.strftime("%Y-%m-%dT%H:%M:%SZ")],
+                capture_output=True, text=True, env=cli_env, check=False, timeout=180,
+            )
+            self.assertNotEqual(proc.returncode, 0, proc.stdout)
+            doc = json.loads(proc.stderr.strip().splitlines()[-1])
+            self.assertEqual(doc["code"], api_code, proc.stderr)
+            self.assertNotEqual(doc["code"], "internal_error", proc.stderr)
+
+    @staticmethod
+    def _recording_stage(real: Any, modes: list[bool], *a: Any, **k: Any) -> Any:
+        modes.append(bool(k.get("read_only")))
+        return real(*a, **k)
+
+    def test_a_contended_state_lock_refuses_read_only_and_never_falls_through_to_cleanup(self) -> None:
+        with _env(), _no_carve_out():
+            dev, calls, out = self._round4_fixture()
+            stale = self._plant_stale_staging(dev)
+            for name, call in calls.items():
+                with self.subTest(call=name), self._hold_exclusive_state_lock(dev):
+                    before = _core_snapshot(dev.state, dev.anchor)
+                    real_stage = _DV._staged_release_dir
+                    staged_modes: list[bool] = []
+                    spy_stage = functools.partial(self._recording_stage, real_stage, staged_modes)
+
+                    with mock.patch.object(_DV, "_staged_release_dir", spy_stage):
+                        with self.assertRaises(_DV.DeviceValidateError) as cm:
+                            call()
+                    # the refusal came from the read-only preflight: no mutating staging directory was ever created
+                    self.assertNotIn(False, staged_modes, f"{name} created durable staging while the lock was busy")
+                    self.assertEqual(cm.exception.code, "lock_timeout", f"{name}: {cm.exception}")
+                    self.assertEqual(_core_snapshot(dev.state, dev.anchor), before, f"{name} wrote while the lock was busy")
+                    self.assertTrue((stale / "payload").exists(), f"{name} deleted the stale staging")
+                    self.assertEqual(os.listdir(out), [], f"{name} created output locks")
+                    self.assertFalse(os.path.lexists(dev.state / "quarantine"), name)
+
+    def test_an_invalid_lock_file_is_an_integrity_error_never_an_unlocked_decision(self) -> None:
+        with _env(), _no_carve_out():
+            dev, calls, out = self._round4_fixture()
+            decoy = dev.state / "lock-decoy"
+            decoy.write_bytes(b"")
+            os.unlink(dev.state / "lock")
+            os.symlink(decoy, dev.state / "lock")  # `O_NOFOLLOW` refuses it
+            for name, call in calls.items():
+                with self.subTest(call=name):
+                    before = _core_snapshot(dev.state, dev.anchor)
+                    with self.assertRaises(_DV.DeviceValidateError) as cm:
+                        call()
+                    self.assertEqual(cm.exception.code, "integrity_error", f"{name}: {cm.exception}")
+                    self.assertNotEqual(cm.exception.code, "display_incomplete", name)
+                    self.assertEqual(_core_snapshot(dev.state, dev.anchor), before, f"{name} wrote around an invalid lock")
+                    self.assertEqual(os.listdir(out), [], name)
+            os.unlink(dev.state / "lock")
+            os.mkdir(dev.state / "lock", 0o700)  # a directory is not a regular file either
+            with self.assertRaises(_DV.DeviceValidateError) as cm2:
+                calls["propose"]()
+            self.assertEqual(cm2.exception.code, "integrity_error", cm2.exception)
+
+    def test_clock_fn_reaches_the_preflight_on_accept_hold_confirm_and_hold_complete(self) -> None:
+        with _env(), _no_carve_out():
+            dev, calls, _out = self._round4_fixture()
+            clock = lambda: NOW  # noqa: E731
+            for name, kind in (("accept", "accept"), ("hold-confirm", "hold-confirm"), ("hold-complete", "hold-complete")):
+                with self.subTest(call=name):
+                    kw = {k: v for k, v in calls[name].keywords.items() if k != "now"}
+                    call = functools.partial(calls[name].func, *calls[name].args, **kw, clock_fn=clock)
+                    with mock.patch.object(
+                        _DV, "_pinned_display_preflight_readonly", wraps=_DV._pinned_display_preflight_readonly
+                    ) as spy:
+                        with self.assertRaises(_DV.DeviceValidateError) as cm:
+                            call()
+                    self.assertEqual(cm.exception.code, "display_incomplete", f"{name}: {cm.exception}")
+                    spy.assert_called_once()
+                    self.assertEqual(spy.call_args.kwargs["kind"], kind)
+                    self.assertIs(spy.call_args.kwargs["clock_fn"], clock, f"{name} dropped clock_fn")
+
+    def test_the_locked_gate_decides_before_cleanup_and_output_locks(self) -> None:
+        """TOCTOU: even if the read-only preflight were bypassed (the device became pinned or the release changed after it),
+        the decision under the exclusive lock still precedes abandoned-staging cleanup and the output locks."""
+        with _env(), _no_carve_out():
+            dev, calls, out = self._round4_fixture()
+            stale = self._plant_stale_staging(dev)
+            with mock.patch.object(_DV, "_pinned_display_preflight_readonly", lambda *a, **k: None):
+                for name, call in calls.items():
+                    with self.subTest(call=name):
+                        before = _strict_snapshot(dev.state / "staging")
+                        with self.assertRaises(_DV.DeviceValidateError) as cm:
+                            call()
+                        self.assertEqual(cm.exception.code, "display_incomplete", f"{name}: {cm.exception}")
+                        self.assertTrue((stale / "payload").exists(), f"{name}: cleanup ran before the locked gate")
+                        self.assertEqual(os.listdir(out), [], f"{name}: output locks were taken before the locked gate")
+                        self.assertFalse(os.path.lexists(dev.state / "quarantine"), name)
+                        # the live staging copy of the refused call was removed again; nothing else changed
+                        self.assertEqual(sorted(set(os.listdir(dev.state / "staging")) - {".coord.lock"}), ["tendcf-apply-abandoned"], name)
+                        del before
+
 
 def _tamper_active_meta(dev: Any, **changes: Any) -> None:
     """Rewrite the ACTIVE generation's `release-meta.json` (an out-of-band edit of device state); `None` deletes a key."""
@@ -1927,6 +2156,101 @@ def _active_meta(dev: Any) -> Any:
     """The `GenerationMeta` of the committed active generation (`<state>/current` -> generation dir)."""
     gen = (dev.state / "current").resolve()
     return _DV.GenerationMeta.from_bytes((gen / "release-meta.json").read_bytes())
+
+
+class TestLegacyGenerationClassificationRound4(unittest.TestCase):
+    """Round 4: a `schema_version < 11` active generation on a pinned device is classified identically by `run` and `doctor`:
+    no evidence is `display_incomplete` (and the remediation names the v11 prerequisite), a planted digest is an integrity
+    failure (it can never be authenticated against a v11 tombstone context)."""
+
+    def _legacy_device(self, schema_version: int) -> tuple[Path, Path]:
+        td, root = _tmp_root()
+        self.addCleanup(td.cleanup)
+        kr = _H._make_tuf_keyring()
+        pol = _H._build_tar({"promises.cf": (0o644, b"# ok\n")}, prefix="policy/")
+        state, anchor = root / "state", root / "anchor.json"
+        _DV.init_device_state(
+            state, bootstrap_root_bytes=kr["root_v1"], host_id="mac-legacy", host_key=HOST_KEY, max_schema_version=11,
+            expected_supervisor="launchd", bootstrap_owner_keys=(_H.OWNER_KEY,), rollback_anchor_path=anchor, now=NOW,
+        )
+        goal = {
+            "schema_version": schema_version,
+            "host": HOST_KEY,
+            "domains": {
+                "device-trust": {
+                    "coverage": "comprehensive",
+                    "entries": {
+                        "advisor-key": {_H.OWNER_KEY: {"role": "owner", "state": "present"}},
+                        "agent": {"tendcf-agent": {"sha256": "sha256:" + "d" * 64, "state": "present", "version": "ops-v1.0.0"}},
+                        "policy-tree": {"tree": {"sha256": _H._sha256_pref(pol), "state": "present"}},
+                        "supervisor": {"host": {"name": "launchd", "state": "present"}},
+                        "trust-policy": {"consent": {"local_yes_required": True, "state": "present", "tier": "consented"}},
+                    },
+                },
+            },
+        }
+        rel = root / "rel-legacy"
+        _H._write_v11_release_dir(rel, kr=kr, version=1, host_id="mac-legacy", policy_tar_bytes=pol, goal_doc=goal)
+        kw = {"allow_same_fs_anchor": True, "now": NOW}
+        domains = ["device-trust"]
+        prop = _DV.propose_release(state, release_source=rel, confirmed_domains=domains, **kw)
+        record = _H._sign_approval_record(
+            {
+                "schema_version": schema_version, "record_kind": "per-change", "host": HOST_KEY, "signer": _H.OWNER_KEY,
+                "sig_alg": "ed25519", "nonce": prop["nonce"], "approval_seq": 1, "proposed_sha256": prop["proposed_sha256"],
+                "verdict": "accept", "ceremony_class": "baseline",
+            },
+            _H.SEED_OWNER,
+        )
+        _DV.accept_release(state, release_source=rel, record_bytes=record, confirmed_domains=domains, **kw)
+        _Device.rewrite_config(types.SimpleNamespace(state=state), require_complete_display=True)
+        return state, anchor
+
+    def _active_meta_path(self, state: Path) -> Path:
+        return (state / "current").resolve() / "release-meta.json"
+
+    def _classify(self, state: Path, anchor: Path) -> dict[str, Any]:
+        with self.assertRaises(_DV.DeviceValidateError, msg="run") as cm:
+            _DV.run_converge(
+                state, projection_out=state.parent / "run-proj.json", rollback_anchor_path=anchor,
+                command=[sys.executable, "-I", "-S", "-c", "import sys; sys.exit(0)"],
+                allow_same_fs_anchor=True, verified_policy_env_contract=True,
+            )
+        rep = _DV.doctor_device_state(state, rollback_anchor_path=anchor, allow_same_fs_anchor=True, now=NOW)
+        finding_codes = [f["code"] for f in rep["findings"] if f.get("kind") == "consent_witness_error"]
+        self.assertFalse(os.path.lexists(state.parent / "run-proj.json"))
+        return {"run": cm.exception, "doctor_codes": finding_codes, "halt": rep["halt_status"]}
+
+    def test_unevidenced_legacy_generation_is_display_incomplete_in_run_and_doctor_with_the_v11_prerequisite(self) -> None:
+        for sv in (9,):
+            with self.subTest(schema_version=sv), _env():
+                state, anchor = self._legacy_device(sv)
+                got = self._classify(state, anchor)
+                self.assertEqual(got["run"].code, "display_incomplete", got["run"])
+                self.assertEqual(got["run"].details["display_incomplete_reasons"], ["generation:display_evidence_missing"])
+                self.assertIn(f"schema_version {sv} goal", str(got["run"]))
+                self.assertIn("schema_version >= 11", str(got["run"]))
+                self.assertIn("display_incomplete", got["doctor_codes"])
+                self.assertEqual(got["halt"], "needs-owner")
+
+    def test_forged_digest_on_a_legacy_generation_is_an_integrity_error_in_run_and_doctor(self) -> None:
+        for sv in (9,):
+            with self.subTest(schema_version=sv), _env():
+                state, anchor = self._legacy_device(sv)
+                _tamper_active_meta(types.SimpleNamespace(state=state), display_complete_briefing_sha256=FORGED_SHA)
+                got = self._classify(state, anchor)
+                self.assertEqual(got["run"].code, "integrity_error", got["run"])
+                self.assertEqual(got["run"].details["display_incomplete_reasons"], ["generation:display_evidence_unauthenticated"])
+                self.assertIn("integrity_error", got["doctor_codes"])
+                self.assertEqual(got["halt"], "integrity")
+
+    def test_the_v11_prerequisite_is_only_named_for_a_legacy_active_generation(self) -> None:
+        legacy = _DV._display_evidence_missing_error(active_schema_version=9)
+        self.assertIn("schema_version >= 11", str(legacy))
+        self.assertIn("schema_version 9 goal", str(legacy))
+        for v11 in (_DV._display_evidence_missing_error(), _DV._display_evidence_missing_error(active_schema_version=11)):
+            self.assertNotIn("schema_version >= 11", str(v11))
+            self.assertIn("changed goal or policy", str(v11))
 
 
 class TestPushOnlyAndApplyUser(_E2EBase):

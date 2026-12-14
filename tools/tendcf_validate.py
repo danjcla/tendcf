@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 import copy
 import dataclasses
 import datetime
@@ -11785,73 +11786,66 @@ def _validate_owner_adoptability_before_provision(
         )
 
 
-def _pinned_display_preflight_readonly(
+def _pinned_display_decide(
     abs_state: Path,
     *,
+    cfg_pre: DeviceConfig,
+    release_dir: Path,
     kind: str,
-    release_source: Path | bytes,
-    is_bundle: bool,
     revoked_versions: Sequence[int],
-    lock_timeout: float,
-    now: datetime.datetime | None,
+    current_time: datetime.datetime,
     is_readoption: bool = False,
     record_bytes: bytes | None = None,
     display_confirmed: bool = False,
 ) -> None:
-    """N6/E10 (#204): refuse a display-incomplete release on a `require_complete_display` device BEFORE any durable write.
+    """Verify a staged release with `write_quarantine=False` and apply the display-completeness verdict of `kind`.
 
-    Runs ahead of every mutating step of `propose` / `accept` / `hold-confirm` / `hold-complete`: the exclusive state lock
-    (which creates and `fchmod`s `<state_dir>/lock`), the `staging/` directory and its abandoned-staging cleanup, the output
-    locks next to `projection_out` / `policy_symlink`, the mutating approval store and parity check, and the quarantine copy.
-    It verifies the release with the same read-only machinery as `preview` / `hold-show` (a shared lock when one can be
-    taken, none when the lock file does not exist yet) and applies the SAME verdict the locked path later applies, so a
-    refusal here is a refusal the locked path would also have made. It only ever raises `display_incomplete`: any other
-    condition (a busy lock, a missing/odd lock file, an expired release, ...) means "no decision here", and the mutating path
-    re-verifies everything under its own locks and reports its own error, so this layer can never weaken a gate.
+    Shared by the read-only preflight and by the locked mutating paths (which call it right after taking the exclusive state
+    lock, BEFORE abandoned-staging cleanup, output locks, the mutating approval store or quarantine). It only ever raises
+    `display_incomplete`: every other condition, including an approval-record `EnforcementError`, means "no decision here",
+    and the caller's own locked path re-verifies and reports its own mapped error, so this layer can never weaken a gate.
     """
-    cfg0 = _load_device_config_if_present(abs_state)
-    if cfg0 is None or not cfg0.require_complete_display:
-        return
     try:
-        with contextlib.ExitStack() as stack:
-            try:
-                locked = stack.enter_context(_acquire_state_lock_readonly(abs_state))
-            except DeviceValidateError:
-                locked = True  # no usable lock file to share: verify read-only without one (a decision is never taken on it alone)
-            if not locked:
-                return
-            release_dir_cm = _staged_release_dir(
-                abs_state,
-                release_source=release_source,
-                is_bundle=is_bundle,
-                read_only=True,
-                preview_only=True,
-                lock_timeout=lock_timeout,
+        vc = _verify_release_under_lock(
+            abs_state,
+            cfg_pre=cfg_pre,
+            release_dir=release_dir,
+            revoked_versions=revoked_versions,
+            current_time=current_time,
+            enforce_push_only_consent=False,
+            write_quarantine=False,
+        )
+        if not vc.cfg.require_complete_display:
+            return
+        baseline = vc.prior_goal_doc
+        completeness: Any = None
+        what = ""
+        if kind == "propose":
+            if (
+                vc.prior_meta is not None
+                and not vc.current_damaged
+                and hmac.compare_digest(vc.goal_sha, vc.prior_meta.goal_sha256)
+                and hmac.compare_digest(vc.policy_sha, vc.prior_meta.policy_tar_sha256)
+                and hmac.compare_digest(vc.proj_sha, vc.prior_meta.projection_sha256)
+            ):
+                return  # identical content: the locked path reports `already_applied` / `metadata_refresh_only`
+            diff, cc = _propose_diff_and_ceremony_class(abs_state, vc, baseline_goal=baseline, is_readoption=is_readoption)
+            _d, _s, completeness = _render_change_briefing_ex(
+                vc,
+                baseline_goal=baseline,
+                diff=diff,
+                ceremony_class=cc,
+                is_readoption=is_readoption,
+                updates_recovery_owners=_will_update_pinned_owners(vc, is_readoption=is_readoption, is_per_change=True),
             )
-            cfg_pre, release_dir, _exclude = stack.enter_context(release_dir_cm)
-            vc = _verify_release_under_lock(
-                abs_state,
-                cfg_pre=cfg_pre,
-                release_dir=release_dir,
-                revoked_versions=revoked_versions,
-                current_time=now or datetime.datetime.now(datetime.timezone.utc),
-                enforce_push_only_consent=False,
-                write_quarantine=False,
-            )
-            if not vc.cfg.require_complete_display:
+            what = "propose / preview of this release"
+        elif kind == "accept":
+            if record_bytes is None:
                 return
-            baseline = vc.prior_goal_doc
-            completeness: Any = None
-            what = ""
-            if kind == "propose":
-                if (
-                    vc.prior_meta is not None
-                    and not vc.current_damaged
-                    and hmac.compare_digest(vc.goal_sha, vc.prior_meta.goal_sha256)
-                    and hmac.compare_digest(vc.policy_sha, vc.prior_meta.policy_tar_sha256)
-                    and hmac.compare_digest(vc.proj_sha, vc.prior_meta.projection_sha256)
-                ):
-                    return  # identical content: the locked path reports `already_applied` / `metadata_refresh_only`
+            shape = _AE.validate_approval_record_shape(_AE.parse_strict_json(record_bytes))
+            if shape["record_kind"] == "per-change":
+                if shape["verdict"] != "accept":
+                    return  # rejecting is always allowed and activates nothing
                 diff, cc = _propose_diff_and_ceremony_class(abs_state, vc, baseline_goal=baseline, is_readoption=is_readoption)
                 _d, _s, completeness = _render_change_briefing_ex(
                     vc,
@@ -11861,67 +11855,156 @@ def _pinned_display_preflight_readonly(
                     is_readoption=is_readoption,
                     updates_recovery_owners=_will_update_pinned_owners(vc, is_readoption=is_readoption, is_per_change=True),
                 )
-                what = "propose / preview of this release"
-            elif kind == "accept":
-                if record_bytes is None:
+                what = "accept of this release"
+            elif shape["record_kind"] == "standing-application":
+                if baseline is None:
                     return
-                shape = _AE.validate_approval_record_shape(_AE.parse_strict_json(record_bytes))
-                if shape["record_kind"] == "per-change":
-                    if shape["verdict"] != "accept":
-                        return  # rejecting is always allowed and activates nothing
-                    diff, cc = _propose_diff_and_ceremony_class(
-                        abs_state, vc, baseline_goal=baseline, is_readoption=is_readoption
-                    )
-                    _d, _s, completeness = _render_change_briefing_ex(
-                        vc,
-                        baseline_goal=baseline,
-                        diff=diff,
-                        ceremony_class=cc,
-                        is_readoption=is_readoption,
-                        updates_recovery_owners=_will_update_pinned_owners(
-                            vc, is_readoption=is_readoption, is_per_change=True
-                        ),
-                    )
-                    what = "accept of this release"
-                elif shape["record_kind"] == "standing-application":
-                    if baseline is None:
-                        return
-                    diff = _AE.compute_authoritative_diff(baseline, vc.goal_doc, vc.cfg.host_key)
-                    cc, _classes = _AE.analyze_diff_classes(
-                        diff,
-                        baseline_goal=baseline,
-                        proposed_goal=vc.goal_doc,
-                        pw_dir_resolver=_default_pw_dir_resolver,
-                        extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
-                    )
-                    _d, _s, completeness = _render_change_briefing_ex(
-                        vc, baseline_goal=baseline, diff=diff, ceremony_class=cc
-                    )
-                    what = "standing display confirmation" if display_confirmed else "standing application"
-                else:
-                    return
-            elif kind in ("hold-confirm", "hold-complete"):
-                diff = None
-                cc = "baseline"
-                if baseline is not None:
-                    diff = _AE.compute_authoritative_diff(baseline, vc.goal_doc, vc.cfg.host_key)
-                    cc, _classes = _AE.analyze_diff_classes(
-                        diff,
-                        baseline_goal=baseline,
-                        proposed_goal=vc.goal_doc,
-                        pw_dir_resolver=_default_pw_dir_resolver,
-                        extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
-                    )
-                elif kind == "hold-complete":
-                    return  # the locked path refuses `no_applied_baseline`
+                diff = _AE.compute_authoritative_diff(baseline, vc.goal_doc, vc.cfg.host_key)
+                cc, _classes = _AE.analyze_diff_classes(
+                    diff,
+                    baseline_goal=baseline,
+                    proposed_goal=vc.goal_doc,
+                    pw_dir_resolver=_default_pw_dir_resolver,
+                    extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
+                )
                 _d, _s, completeness = _render_change_briefing_ex(vc, baseline_goal=baseline, diff=diff, ceremony_class=cc)
-                what = "hold display confirmation" if kind == "hold-confirm" else "hold completion"
+                what = "standing display confirmation" if display_confirmed else "standing application"
             else:
                 return
-            _require_complete_display(vc.cfg, completeness, what=what)
+        elif kind in ("hold-confirm", "hold-complete"):
+            diff = None
+            cc = "baseline"
+            if baseline is not None:
+                diff = _AE.compute_authoritative_diff(baseline, vc.goal_doc, vc.cfg.host_key)
+                cc, _classes = _AE.analyze_diff_classes(
+                    diff,
+                    baseline_goal=baseline,
+                    proposed_goal=vc.goal_doc,
+                    pw_dir_resolver=_default_pw_dir_resolver,
+                    extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
+                )
+            elif kind == "hold-complete":
+                return  # the locked path refuses `no_applied_baseline`
+            _d, _s, completeness = _render_change_briefing_ex(vc, baseline_goal=baseline, diff=diff, ceremony_class=cc)
+            what = "hold display confirmation" if kind == "hold-confirm" else "hold completion"
+        else:
+            return
+        _require_complete_display(vc.cfg, completeness, what=what)
+    except _AE.EnforcementError:
+        return  # a malformed/unverifiable approval record or diff: the locked path maps and logs its own refusal
     except DeviceValidateError as exc:
         if exc.code == "display_incomplete":
             raise
+
+
+def _pinned_display_decide_if_pinned(
+    abs_state: Path,
+    *,
+    cfg_pre: DeviceConfig,
+    release_dir: Path,
+    kind: str,
+    revoked_versions: Sequence[int],
+    now: datetime.datetime | None,
+    clock_fn: Any | None = None,
+    is_readoption: bool = False,
+    record_bytes: bytes | None = None,
+    display_confirmed: bool = False,
+) -> None:
+    """Locked-path gate: on a `require_complete_display` device, decide display completeness before cleanup/output locks."""
+    if not cfg_pre.require_complete_display:
+        return
+    _pinned_display_decide(
+        abs_state,
+        cfg_pre=cfg_pre,
+        release_dir=release_dir,
+        kind=kind,
+        revoked_versions=revoked_versions,
+        current_time=_sample_utc(now, clock_fn),
+        is_readoption=is_readoption,
+        record_bytes=record_bytes,
+        display_confirmed=display_confirmed,
+    )
+
+
+@contextlib.contextmanager
+def _gated_after(cm: Any, gate: Any) -> Iterator[Any]:
+    """Enter `cm`, run `gate()` while it is held, and release `cm` again if the gate refuses (#204: gate BEFORE later contexts)."""
+    with cm as value:
+        gate()
+        yield value
+
+
+def _pinned_display_preflight_readonly(
+    abs_state: Path,
+    *,
+    kind: str,
+    release_source: Path | bytes,
+    is_bundle: bool,
+    revoked_versions: Sequence[int],
+    lock_timeout: float,
+    now: datetime.datetime | None,
+    clock_fn: Any | None = None,
+    is_readoption: bool = False,
+    record_bytes: bytes | None = None,
+    display_confirmed: bool = False,
+) -> None:
+    """N6/E10 (#204): refuse a display-incomplete release on a `require_complete_display` device BEFORE any durable write.
+
+    Runs ahead of every mutating step of `propose` / `accept` / `hold-confirm` / `hold-complete`: the exclusive state lock
+    (which creates and `fchmod`s `<state_dir>/lock`), the `staging/` directory and its abandoned-staging cleanup, the output
+    locks next to `projection_out` / `policy_symlink`, the mutating approval store and parity check, and the quarantine copy.
+    It verifies the release with the same read-only machinery as `preview` / `hold-show`, holding a SHARED state lock for
+    the whole decision (none when the lock file does not exist yet, i.e. a cold `state_dir`), and applies the SAME verdict
+    the locked path later applies.
+
+    A contended shared lock is retried for up to `lock_timeout` seconds and then refused with `lock_timeout` (the exclusive
+    lock the mutating path needs would time out the same way); it is never treated as permission to fall through into
+    staging, locks or cleanup. A lock file that exists but is a symlink, a non-regular file or foreign-owned is an
+    `integrity_error`, never an unlocked decision. Besides `display_incomplete` and those two refusals, any other condition
+    means "no decision here": the mutating path re-verifies everything under its own locks and reports its own error.
+    """
+    cfg0 = _load_device_config_if_present(abs_state)
+    if cfg0 is None or not cfg0.require_complete_display:
+        return
+    deadline = time.monotonic() + max(0.0, float(lock_timeout))
+    while True:
+        with _acquire_state_lock_readonly(abs_state, allow_absent=True) as locked:
+            if locked:
+                try:
+                    with contextlib.ExitStack() as stack:
+                        cfg_pre, release_dir, _exclude = stack.enter_context(
+                            _staged_release_dir(
+                                abs_state,
+                                release_source=release_source,
+                                is_bundle=is_bundle,
+                                read_only=True,
+                                preview_only=True,
+                                lock_timeout=lock_timeout,
+                            )
+                        )
+                        _pinned_display_decide(
+                            abs_state,
+                            cfg_pre=cfg_pre,
+                            release_dir=release_dir,
+                            kind=kind,
+                            revoked_versions=revoked_versions,
+                            current_time=_sample_utc(now, clock_fn),
+                            is_readoption=is_readoption,
+                            record_bytes=record_bytes,
+                            display_confirmed=display_confirmed,
+                        )
+                except DeviceValidateError as exc:
+                    if exc.code == "display_incomplete":
+                        raise
+                    # staging a hostile/odd release is the mutating path's job to report with its own code
+                return
+        if time.monotonic() >= deadline:
+            raise DeviceValidateError(
+                f"REFUSED: timed out after {lock_timeout}s waiting for the shared state lock held by an active apply or run "
+                "(display-completeness preflight; nothing was written)",
+                code="lock_timeout",
+            )
+        time.sleep(0.05)
 
 
 def propose_release(
@@ -12233,6 +12316,18 @@ def _propose_or_preview_release(
                 raise DeviceValidateError("REFUSED: state lock held by active apply or run", code="busy")
             # H7: Sample production UTC clock inside lock at the decision point!
             current_time = now or datetime.datetime.now(datetime.timezone.utc)
+            if not preview_only and cfg_pre.require_complete_display:
+                # N6/E10 (#204): decide display completeness under the exclusive lock BEFORE the abandoned-staging cleanup
+                # (a refusal must not delete anything); the read-only preflight above only narrows this window.
+                _pinned_display_decide(
+                    abs_state,
+                    cfg_pre=cfg_pre,
+                    release_dir=release_dir,
+                    kind="propose",
+                    revoked_versions=revoked_versions,
+                    current_time=current_time,
+                    is_readoption=is_readoption,
+                )
             if not preview_only:
                 _cleanup_abandoned_staging(
                     abs_state / "staging",
@@ -12603,6 +12698,7 @@ def accept_release(
         revoked_versions=revoked_versions,
         lock_timeout=lock_timeout,
         now=now,
+        clock_fn=clock_fn,
         is_readoption=is_readoption,
         record_bytes=record_bytes,
         display_confirmed=display_confirmed,
@@ -12616,7 +12712,22 @@ def accept_release(
         lock_timeout=lock_timeout,
     ) as (cfg_pre, release_dir, exclude_name):
         with (
-            _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout),
+            _gated_after(
+                _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout),
+                functools.partial(
+                    _pinned_display_decide_if_pinned,
+                    abs_state,
+                    cfg_pre=cfg_pre,
+                    release_dir=release_dir,
+                    kind="accept",
+                    revoked_versions=revoked_versions,
+                    now=now,
+                    clock_fn=clock_fn,
+                    is_readoption=is_readoption,
+                    record_bytes=record_bytes,
+                    display_confirmed=display_confirmed,
+                ),
+            ),
             _acquire_output_locks((abs_proj, abs_pol), nonblocking=False, timeout_seconds=lock_timeout),
         ):
             verify_time = _sample_utc(now, clock_fn)
@@ -13360,6 +13471,7 @@ def confirm_hold_display_for_device(
         revoked_versions=revoked_versions,
         lock_timeout=lock_timeout,
         now=now,
+        clock_fn=clock_fn,
     )
     with _staged_release_dir(
         abs_state,
@@ -13370,6 +13482,14 @@ def confirm_hold_display_for_device(
     ) as (cfg_pre, release_dir, exclude_name):
         with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
             verify_time = _sample_utc(now, clock_fn)
+            _pinned_display_decide_if_pinned(
+                abs_state,
+                cfg_pre=cfg_pre,
+                release_dir=release_dir,
+                kind="hold-confirm",
+                revoked_versions=revoked_versions,
+                now=verify_time,
+            )
             _cleanup_abandoned_staging(abs_state / "staging", exclude_name=exclude_name, nonblocking=True)
             vc = _verify_release_under_lock(
                 abs_state,
@@ -13496,6 +13616,7 @@ def complete_hold_for_device(
         revoked_versions=revoked_versions,
         lock_timeout=lock_timeout,
         now=now,
+        clock_fn=clock_fn,
     )
     with _staged_release_dir(
         abs_state,
@@ -13505,7 +13626,19 @@ def complete_hold_for_device(
         lock_timeout=lock_timeout,
     ) as (cfg_pre, release_dir, exclude_name):
         with (
-            _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout),
+            _gated_after(
+                _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout),
+                functools.partial(
+                    _pinned_display_decide_if_pinned,
+                    abs_state,
+                    cfg_pre=cfg_pre,
+                    release_dir=release_dir,
+                    kind="hold-complete",
+                    revoked_versions=revoked_versions,
+                    now=now,
+                    clock_fn=clock_fn,
+                ),
+            ),
             _acquire_output_locks((abs_proj, abs_pol), nonblocking=False, timeout_seconds=lock_timeout),
         ):
             verify_time = _sample_utc(now, clock_fn)
@@ -17297,14 +17430,22 @@ def reconcile_device_actuation(
 
 
 @contextlib.contextmanager
-def _acquire_state_lock_readonly(state_dir: Path) -> Iterator[bool]:
-    """Non-mutating shared read lock for `status` (Astra R4 L1, R5 L1/L2): never creates/chmods lock, never blocks on FIFO."""
+def _acquire_state_lock_readonly(state_dir: Path, *, allow_absent: bool = False) -> Iterator[bool]:
+    """Non-mutating shared read lock for `status` (Astra R4 L1, R5 L1/L2): never creates/chmods lock, never blocks on FIFO.
+
+    `allow_absent=True` (#204 pinned display preflight only): a lock file that does not exist at all (`ENOENT`, a cold
+    `state_dir`) yields `True` with nothing held, so the caller can verify read-only; every OTHER defect (a symlink, a
+    non-regular file, a foreign owner, an unreadable file) still raises `integrity_error`.
+    """
     pfd = _open_owned_dir_fd(state_dir, label="state_dir", require_private=True)
     rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         try:
             fd = os.open("lock", rflags, dir_fd=pfd)
         except FileNotFoundError:
+            if allow_absent:
+                yield True
+                return
             # Astra R5 L1: missing lock on an initialized device cannot synchronize against concurrent writers;
             # fail closed with integrity_error WITHOUT creating the lock file!
             raise DeviceValidateError(
@@ -17810,12 +17951,22 @@ def _carry_forward_display_evidence(
     return dataclasses.replace(vc, display_complete_briefing_sha256=prior.display_complete_briefing_sha256)
 
 
-def _display_evidence_missing_error() -> DeviceValidateError:
+def _display_evidence_missing_error(*, active_schema_version: int | None = None) -> DeviceValidateError:
+    if active_schema_version is not None and active_schema_version < 11:
+        advice = (
+            f"The active generation is a schema_version {active_schema_version} goal, which can never carry v11 display "
+            "evidence: cut a NEW release whose goal is schema_version >= 11 (changing only the goal or policy content at "
+            f"schema_version {active_schema_version} would not help), then `propose` + `accept` it under the pin"
+        )
+    else:
+        advice = (
+            "Cut a NEW release (a changed goal or policy) and `propose` + `accept` it under the pin: re-proposing "
+            "an identical release is a no-op and records no new consent"
+        )
     return DeviceValidateError(
         "REFUSED: this device pins require_complete_display but the active generation carries no verified "
         "complete-display evidence; it was accepted before the pin took effect (or by a path that did not verify "
-        "completeness). Cut a NEW release (a changed goal or policy) and `propose` + `accept` it under the pin: re-proposing "
-        "an identical release is a no-op and records no new consent",
+        f"completeness). {advice}",
         code="display_incomplete",
         details={"display_incomplete_reasons": ["generation:display_evidence_missing"]},
     )
@@ -17841,7 +17992,7 @@ def _require_generation_display_evidence(
     ctx_receipt = tombstone_ctx.get("display_receipt_sha256") if isinstance(tombstone_ctx, Mapping) else None
     if meta.display_complete_briefing_sha256 is None:
         if ctx_receipt is None:
-            raise _display_evidence_missing_error()
+            raise _display_evidence_missing_error(active_schema_version=meta.schema_version)
         raise DeviceValidateError(
             "REFUSED: anchor-attested tombstone context commits a complete-display receipt but release-meta.json carries none "
             "(evidence stripped)",
@@ -22541,7 +22692,11 @@ def _run_converge_impl(
                 # evidence. Checked here (read-only store, read-only tombstone context) BEFORE the mutating approval store is
                 # opened and before anything is staged, published or launched.
                 if int(goal_doc.get("schema_version", 0)) < 11:
-                    raise _display_evidence_missing_error()  # a pre-v11 generation can carry no v11 evidence
+                    # A pre-v11 generation can carry no v11 evidence: same classification as `doctor` (missing evidence is
+                    # `display_incomplete`; a digest planted in its release-meta.json can never be authenticated, so it is an
+                    # `integrity_error`).
+                    _require_generation_display_evidence(cfg, meta, tombstone_ctx=None, store=None)
+                    raise _display_evidence_missing_error(active_schema_version=meta.schema_version)
                 _run_tctx = _read_v11_tombstone_context_locked(
                     abs_state,
                     gen_name=gen_name,
