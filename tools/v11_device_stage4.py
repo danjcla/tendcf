@@ -1789,18 +1789,30 @@ def _decode_utf8_lines_keepends(data: bytes) -> list[str] | None:
     return out
 
 
-def _format_unified_diff_bounded(
+def _format_unified_diff_bounded_ex(
     old_bytes: bytes | None,
     new_bytes: bytes | None,
     *,
     label: str,
     budget_remaining: int,
-) -> tuple[str, int, bool]:
-    """Render deterministic bounded unified UTF-8 diff preserving line endings, returning `(text, used_bytes, was_truncated)` (M4/M5/M6)."""
+) -> tuple[str, int, str | None]:
+    """Render deterministic bounded unified UTF-8 diff preserving line endings, returning `(text, used_bytes, gap_code)` (M4/M5/M6).
+
+    `gap_code` is `None` when the diff is shown completely; otherwise the canonical `v11_contract` display-gap code naming
+    why it is not (#204 N6/E10): `diff_lines_cap` (200 lines), `diff_bytes_cap` (16 KiB), `diff_budget_exhausted` (the
+    shared 128 KiB budget, including a diff that could not be shown at all), `content_oversized`, `content_binary`,
+    or `content_digest_only`. An empty `text` with a non-`None` gap means the diff was omitted entirely.
+    """
     if old_bytes == new_bytes:
-        return "", 0, False
+        return "", 0, None
     if budget_remaining <= 0:
-        return "", 0, True
+        return "", 0, _V11C.GAP_DIFF_BUDGET_EXHAUSTED
+    # Which limit binds when the per-file byte cap `cap` is reached: the shared budget only if it is the smaller one.
+    cap_gap = (
+        _V11C.GAP_DIFF_BYTES_CAP
+        if MAX_DIFF_BYTES_PER_FILE <= budget_remaining
+        else _V11C.GAP_DIFF_BUDGET_EXHAUSTED
+    )
 
     o_len = len(old_bytes) if old_bytes is not None else 0
     n_len = len(new_bytes) if new_bytes is not None else 0
@@ -1810,8 +1822,8 @@ def _format_unified_diff_bounded(
         msg = f"large-file {label}: {o_desc} -> {n_desc}"
         raw_m = msg.encode("utf-8")
         if len(raw_m) > budget_remaining:
-            return "", 0, True
-        return msg, len(raw_m), False
+            return "", 0, _V11C.GAP_DIFF_BUDGET_EXHAUSTED
+        return msg, len(raw_m), _V11C.GAP_CONTENT_OVERSIZED
 
     old_lines = _decode_utf8_lines_keepends(old_bytes) if old_bytes is not None else []
     new_lines = _decode_utf8_lines_keepends(new_bytes) if new_bytes is not None else []
@@ -1821,8 +1833,8 @@ def _format_unified_diff_bounded(
         msg = f"binary {label}: {o_desc} -> {n_desc}"
         raw_m = msg.encode("utf-8")
         if len(raw_m) > budget_remaining:
-            return "", 0, True
-        return msg, len(raw_m), False
+            return "", 0, _V11C.GAP_DIFF_BUDGET_EXHAUSTED
+        return msg, len(raw_m), _V11C.GAP_CONTENT_BINARY
 
     assert old_lines is not None and new_lines is not None
     cap = min(MAX_DIFF_BYTES_PER_FILE, budget_remaining)
@@ -1832,7 +1844,7 @@ def _format_unified_diff_bounded(
     # M5: Stream from difflib.unified_diff generator incrementally instead of materializing full list!
     collected: list[str] = []
     used_bytes = 0
-    truncated = False
+    truncated: str | None = None
     diff_iter = difflib.unified_diff(
         old_lines,
         new_lines,
@@ -1843,11 +1855,11 @@ def _format_unified_diff_bounded(
     for idx, line in enumerate(diff_iter):
         clean_line = line.rstrip("\n")
         if idx >= MAX_DIFF_LINES_PER_FILE:
-            truncated = True
+            truncated = _V11C.GAP_DIFF_LINES_CAP
             break
         piece = (("\n" if collected else "") + clean_line).encode("utf-8")
         if used_bytes + len(piece) > cap:
-            truncated = True
+            truncated = cap_gap
             break
         collected.append(clean_line)
         used_bytes += len(piece)
@@ -1859,8 +1871,8 @@ def _format_unified_diff_bounded(
         msg = f"changed {label}: {o_desc} -> {n_desc}"
         raw_m = msg.encode("utf-8")
         if len(raw_m) > cap:
-            return "", 0, True
-        return msg, len(raw_m), truncated
+            return "", 0, cap_gap
+        return msg, len(raw_m), (truncated or _V11C.GAP_CONTENT_DIGEST_ONLY)
 
     rendered = "\n".join(collected)
     if truncated:
@@ -1870,6 +1882,20 @@ def _format_unified_diff_bounded(
             rendered = (rendered + trunc_suffix) if rendered else trunc_suffix.lstrip("\n")
     raw_out = rendered.encode("utf-8")
     return rendered, len(raw_out), truncated
+
+
+def _format_unified_diff_bounded(
+    old_bytes: bytes | None,
+    new_bytes: bytes | None,
+    *,
+    label: str,
+    budget_remaining: int,
+) -> tuple[str, int, bool]:
+    """Legacy `(text, used_bytes, was_truncated)` view of `_format_unified_diff_bounded_ex` (binary/oversized stay `False`)."""
+    text, used, gap = _format_unified_diff_bounded_ex(
+        old_bytes, new_bytes, label=label, budget_remaining=budget_remaining
+    )
+    return text, used, gap in _V11C.DISPLAY_GAP_TRUNCATION_CODES
 
 
 def _load_retained_blob(state_dir: Path, bsha: str, quarantined: QuarantinedV11Release | None) -> bytes | None:
@@ -2030,8 +2056,16 @@ def render_v11_briefing_annotations(
     diff: Mapping[str, Any] | None,
     quarantined: QuarantinedV11Release | None = None,
     ledger_rows: Sequence["ManagedLinkRow"] | None = None,
+    extra_display_gaps: Sequence[tuple[str, str, int]] = (),
 ) -> tuple[dict[str, Any], list[str]]:
-    """Render deterministic O-1/G-2 unified UTF-8 diffs, G-4 `dev_path` labels, and D5 sweep notices."""
+    """Render deterministic O-1/G-2 unified UTF-8 diffs, G-4 `dev_path` labels, and D5 sweep notices.
+
+    Also builds the ONE canonical display-completeness verdict (`v11_contract.DisplayCompleteness`, #204 N6/E10): every
+    file / tree omission, truncation (200 lines, 16 KiB per file, 128 KiB total) and non-renderable (binary, oversized,
+    digest-only) input found here, merged with `extra_display_gaps` that the trusted briefing renderer collected for its
+    own budgets (hunk cap, initial-entry cap, coverage lines, re-adoption). It is returned as
+    `annotations["display_completeness"]`; `briefing_truncated` is derived from it, never computed separately.
+    """
     budget = MAX_BRIEFING_TOTAL_DIFF_BYTES
     file_diffs: dict[str, str] = {}
     tree_diffs: dict[str, dict[str, str]] = {}
@@ -2044,6 +2078,7 @@ def render_v11_briefing_annotations(
     file_displayed = 0
     file_omitted = 0
     file_partial_truncated = 0
+    display_gaps: list[tuple[str, str, int]] = [tuple(g) for g in extra_display_gaps]  # type: ignore[misc]
 
     prop_domains = proposed_goal.get("domains") or {}
     file_targets: list[tuple[str, str, Mapping[str, Any] | None, Mapping[str, Any] | None]] = []
@@ -2059,9 +2094,13 @@ def render_v11_briefing_annotations(
             for fpath, hunk in sorted((kinds.get("file") or {}).items()):
                 if isinstance(hunk, Mapping):
                     file_targets.append((dom_name, fpath, hunk.get("old"), hunk.get("new")))
+                else:
+                    display_gaps.append((_V11C.GAP_ENTRY_NON_RENDERABLE, "file", 1))
             for tid, hunk in sorted((kinds.get("artifact-tree") or {}).items()):
                 if isinstance(hunk, Mapping):
                     tree_targets.append((dom_name, tid, hunk.get("old"), hunk.get("new")))
+                else:
+                    display_gaps.append((_V11C.GAP_ENTRY_NON_RENDERABLE, "tree", 1))
     else:
         for dom_name in sorted(prop_domains.keys()):
             if dom_name == "device-trust":
@@ -2102,20 +2141,24 @@ def render_v11_briefing_annotations(
                     f"verified proposed blob {new_sha} for {dom_name}/{fpath} is unavailable for briefing",
                     code="briefing_content_unavailable",
                 )
-        rendered, used, was_trunc = _format_unified_diff_bounded(
+        rendered, used, gap_code = _format_unified_diff_bounded_ex(
             old_bytes, new_bytes, label=fpath, budget_remaining=budget
         )
+        was_trunc = gap_code in _V11C.DISPLAY_GAP_TRUNCATION_CODES
         budget = max(0, budget - used)
         key = f"{dom_name}/{fpath}"
         if rendered:
             file_displayed += 1
             if was_trunc:
                 file_partial_truncated += 1
+            if gap_code is not None:
+                display_gaps.append((gap_code, "file", 1))
             file_diffs[key] = rendered
             t_note = ", truncated" if was_trunc else ""
             summary_lines.append(f"  [file-diff] {key} ({used}B unified diff{t_note})")
         else:
             file_omitted += 1
+            display_gaps.append((gap_code or _V11C.GAP_CONTENT_DIGEST_ONLY, "file", 1))
 
     if file_omitted > 0:
         summary_lines.append(
@@ -2182,6 +2225,7 @@ def render_v11_briefing_annotations(
                     t_displayed += 1
                 else:
                     t_omitted += 1
+                    display_gaps.append((_V11C.GAP_DIFF_BUDGET_EXHAUSTED, "tree", 1))
                 continue
             # Both absent/file (at least one is "file"). Check mode-only change on identical content!
             if o_ent is not None and n_ent is not None and o_ent[2] == n_ent[2] and o_ent[3] == n_ent[3]:
@@ -2193,6 +2237,7 @@ def render_v11_briefing_annotations(
                     t_displayed += 1
                 else:
                     t_omitted += 1
+                    display_gaps.append((_V11C.GAP_DIFF_BUDGET_EXHAUSTED, "tree", 1))
                 continue
             mode_note = ""
             if o_ent is not None and n_ent is not None and o_ent[1] != n_ent[1]:
@@ -2206,15 +2251,18 @@ def render_v11_briefing_annotations(
                     budget -= mb
                     per_rel[rel] = msg
                     t_displayed += 1
+                    # Digest-only: content over the diff input bound (or the aggregate tree read bound) is never shown.
+                    display_gaps.append((_V11C.GAP_CONTENT_OVERSIZED, "tree", 1))
                 else:
                     t_omitted += 1
+                    display_gaps.append((_V11C.GAP_DIFF_BUDGET_EXHAUSTED, "tree", 1))
                 continue
             ob = o_ent[4] if o_ent is not None else None
             nb = n_ent[4] if n_ent is not None else None
             mode_prefix = (f"# mode-change {tid}/{rel}: {oct(o_ent[1])} -> {oct(n_ent[1])}\n" if mode_note else "")
             prefix_b = len(mode_prefix.encode("utf-8"))
             eff_budget = budget - prefix_b if mode_prefix else budget
-            rendered, used, was_trunc = _format_unified_diff_bounded(
+            rendered, used, gap_code = _format_unified_diff_bounded_ex(
                 ob, nb, label=f"{tid}/{rel}", budget_remaining=max(0, eff_budget)
             )
             if rendered:
@@ -2222,10 +2270,13 @@ def render_v11_briefing_annotations(
                 budget = max(0, budget - (prefix_b + used))
                 per_rel[rel] = full_r
                 t_displayed += 1
-                if was_trunc:
+                if gap_code in _V11C.DISPLAY_GAP_TRUNCATION_CODES:
                     t_partial_trunc += 1
+                if gap_code is not None:
+                    display_gaps.append((gap_code, "tree", 1))
             else:
                 t_omitted += 1
+                display_gaps.append((gap_code or _V11C.GAP_CONTENT_DIGEST_ONLY, "tree", 1))
         tkey = f"{dom_name}/{tid}"
         t_trunc = bool(t_omitted > 0 or t_partial_trunc > 0)
         tree_diff_stats[tkey] = {
@@ -2291,11 +2342,15 @@ def render_v11_briefing_annotations(
         "partial_truncated": file_partial_truncated,
         "truncated": bool(file_omitted > 0 or file_partial_truncated > 0),
     }
-    briefing_truncated = bool(
-        file_diff_stats["truncated"] or any(st["truncated"] for st in tree_diff_stats.values())
-    )
+    completeness = _V11C.DisplayCompleteness.of(display_gaps)
+    # One verdict, no parallel booleans: the legacy flag is a pure function of the canonical object.
+    briefing_truncated = completeness.truncated
     if briefing_truncated:
         summary_lines.append("  [briefing-truncated] one or more diffs were truncated or omitted due to display budget")
+    if not completeness.complete:
+        summary_lines.append(
+            "  [briefing-incomplete] this briefing does not show everything it binds: " + ", ".join(completeness.reason_codes())
+        )
 
     annotations: dict[str, Any] = {
         "file_diffs": file_diffs,
@@ -2303,6 +2358,7 @@ def render_v11_briefing_annotations(
         "tree_diffs": tree_diffs,
         "tree_diff_stats": tree_diff_stats,
         "briefing_truncated": briefing_truncated,
+        "display_completeness": completeness.to_doc(),
         "dev_path_warnings": dev_path_warnings,
         "sweep_removals": sweep_removals,
     }

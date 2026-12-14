@@ -285,10 +285,13 @@ class DeviceConfig:
     generations_root: str | None = None
     # Additive device-pinned production hardening (all default `False`; omitted from `device-config.json` when `False`):
     # N1 refuse `TENDCF_ALLOW_SIMULATED_ANCHOR` / `allow_same_fs_anchor` and require an independent anchor;
-    # E4 refuse every `standing-*` / hold path on the device; N2 require `briefing_sha256` on every v11 per-change accept.
+    # E4 refuse every `standing-*` / hold path on the device; N2 require `briefing_sha256` on every v11 per-change accept;
+    # N6/E10 (#204) refuse to propose or accept any briefing whose canonical display-completeness verdict is incomplete
+    # (hunk / entry / coverage / re-adoption / file / tree caps or non-renderable content), recomputed on the device.
     disallow_simulated_anchor: bool = False
     disallow_standing_grants: bool = False
     require_briefing_sha256: bool = False
+    require_complete_display: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -312,6 +315,8 @@ class DeviceConfig:
             out["disallow_standing_grants"] = True
         if self.require_briefing_sha256:
             out["require_briefing_sha256"] = True
+        if self.require_complete_display:
+            out["require_complete_display"] = True
         return out
 
     @classmethod
@@ -333,6 +338,7 @@ class DeviceConfig:
             "disallow_simulated_anchor",
             "disallow_standing_grants",
             "require_briefing_sha256",
+            "require_complete_display",
         }
         required = {"schema_version", "host_id", "host_key", "max_schema_version", "created_at"}
         if not required.issubset(doc.keys()) or not set(doc.keys()).issubset(allowed):
@@ -398,7 +404,12 @@ class DeviceConfig:
                 )
             gens_root_str = raw_gens.rstrip("/")
         pinned_flags: dict[str, bool] = {}
-        for flag_name in ("disallow_simulated_anchor", "disallow_standing_grants", "require_briefing_sha256"):
+        for flag_name in (
+            "disallow_simulated_anchor",
+            "disallow_standing_grants",
+            "require_briefing_sha256",
+            "require_complete_display",
+        ):
             raw_flag = doc.get(flag_name, False)
             if not isinstance(raw_flag, bool):
                 raise DeviceValidateError(
@@ -406,6 +417,11 @@ class DeviceConfig:
                     code="integrity_error",
                 )
             pinned_flags[flag_name] = raw_flag
+        if pinned_flags["require_complete_display"] and max_sv < 11:
+            raise DeviceValidateError(
+                "REFUSED: device-config.require_complete_display requires max_schema_version >= 11",
+                code="integrity_error",
+            )
         created_at = doc["created_at"]
         try:
             _TUF.parse_utc_timestamp(created_at, label="device-config.created_at")
@@ -423,6 +439,7 @@ class DeviceConfig:
             disallow_simulated_anchor=pinned_flags["disallow_simulated_anchor"],
             disallow_standing_grants=pinned_flags["disallow_standing_grants"],
             require_briefing_sha256=pinned_flags["require_briefing_sha256"],
+            require_complete_display=pinned_flags["require_complete_display"],
         )
 
 
@@ -2324,12 +2341,14 @@ def _bootstrap_device_config(
     disallow_simulated_anchor: bool = False,
     disallow_standing_grants: bool = False,
     require_briefing_sha256: bool = False,
+    require_complete_display: bool = False,
 ) -> DeviceConfig:
     """Validate first-adoption identity and trust inputs without touching state."""
     for flag_name, flag_val in (
         ("disallow_simulated_anchor", disallow_simulated_anchor),
         ("disallow_standing_grants", disallow_standing_grants),
         ("require_briefing_sha256", require_briefing_sha256),
+        ("require_complete_display", require_complete_display),
     ):
         if not isinstance(flag_val, bool):
             raise DeviceValidateError(
@@ -2363,6 +2382,12 @@ def _bootstrap_device_config(
             code="usage_error",
             exit_code=EXIT_USAGE,
         )
+    if require_complete_display and max_schema_version < 11:
+        raise DeviceValidateError(
+            "REFUSED: require_complete_display needs max_schema_version >= 11 (the canonical completeness verdict lives in the v11 modules)",
+            code="usage_error",
+            exit_code=EXIT_USAGE,
+        )
     if max_schema_version >= 11 and not _has_v11_runtime_modules():
         raise DeviceValidateError(
             "REFUSED: max_schema_version >= 11 requires installed sibling v11_contract.py and v11_device_stage4.py",
@@ -2382,6 +2407,7 @@ def _bootstrap_device_config(
         disallow_simulated_anchor=disallow_simulated_anchor,
         disallow_standing_grants=disallow_standing_grants,
         require_briefing_sha256=require_briefing_sha256,
+        require_complete_display=require_complete_display,
     )
 
 
@@ -2453,11 +2479,12 @@ def init_device_state(
     disallow_simulated_anchor: bool = False,
     disallow_standing_grants: bool = False,
     require_briefing_sha256: bool = False,
+    require_complete_display: bool = False,
 ) -> dict[str, Any]:
     """Initialize device `<state_dir>` (`0700`, owned by `geteuid()`) with verified `trusted-root.json` and `device-config.json`.
 
     The optional device-pinned production flags (`disallow_simulated_anchor` `N1`, `disallow_standing_grants` `E4`,
-    `require_briefing_sha256` `N2`) are persisted in `device-config.json`; with `disallow_simulated_anchor` an
+    `require_briefing_sha256` `N2`, `require_complete_display` `N6`/`E10`) are persisted in `device-config.json`; with `disallow_simulated_anchor` an
     independent anchor must already be resolvable (given or externally pinned) and is validated BEFORE any write.
 
     Resumes cleanly ONLY if an earlier interrupted `init` wrote the exact same `bootstrap_root_bytes`
@@ -2474,6 +2501,7 @@ def init_device_state(
         disallow_simulated_anchor=disallow_simulated_anchor,
         disallow_standing_grants=disallow_standing_grants,
         require_briefing_sha256=require_briefing_sha256,
+        require_complete_display=require_complete_display,
     )
     host_id, host_key = cfg.host_id, cfg.host_key
     try:
@@ -2602,7 +2630,12 @@ def init_device_state(
             "expected_supervisor": expected_supervisor,
         }
         # Pinned flags are reported only when set so the legacy report shape is unchanged for ordinary devices.
-        for pinned_name in ("disallow_simulated_anchor", "disallow_standing_grants", "require_briefing_sha256"):
+        for pinned_name in (
+            "disallow_simulated_anchor",
+            "disallow_standing_grants",
+            "require_briefing_sha256",
+            "require_complete_display",
+        ):
             if getattr(cfg, pinned_name):
                 init_report[pinned_name] = True
         return init_report
@@ -11187,6 +11220,13 @@ def _will_update_pinned_owners(
     )
 
 
+# Display budgets of the trusted briefing renderer. Each one that bites is recorded as a typed gap in the canonical
+# `v11_contract.DisplayCompleteness` verdict (#204 N6/E10); the caps themselves are unchanged.
+BRIEFING_MAX_HUNK_LINES = 32
+BRIEFING_MAX_INITIAL_ENTRY_LINES = 64
+BRIEFING_MAX_COVERAGE_LINES = 32
+
+
 def render_change_briefing(
     vc: _VerifiedRelease,
     *,
@@ -11198,6 +11238,54 @@ def render_change_briefing(
     briefing_format_version: int = 2,
 ) -> tuple[dict[str, Any], str]:
     """Build a deterministic, pure-stdlib Step 9 briefing document and its JCS SHA-256 digest (R10 M4 + R9 H2)."""
+    briefing_doc, briefing_sha, _completeness = _render_change_briefing_ex(
+        vc,
+        baseline_goal=baseline_goal,
+        diff=diff,
+        ceremony_class=ceremony_class,
+        is_readoption=is_readoption,
+        updates_recovery_owners=updates_recovery_owners,
+        briefing_format_version=briefing_format_version,
+    )
+    return briefing_doc, briefing_sha
+
+
+def _require_complete_display(cfg: DeviceConfig, completeness: Any, *, what: str) -> None:
+    """N6/E10 (#204): on a device that pins `require_complete_display`, refuse unless the canonical verdict is complete.
+
+    `completeness` is the `v11_contract.DisplayCompleteness` the validator itself just recomputed from the verified release
+    and the device's own baseline; it is never a caller-supplied or pre-rendered flag. A missing or foreign verdict fails
+    closed, so a signed `briefing_sha256` over an abbreviated display authorizes nothing on a pinned device.
+    """
+    if not cfg.require_complete_display:
+        return
+    v11c = _get_v11_contract()
+    if not isinstance(completeness, v11c.DisplayCompleteness):
+        raise DeviceValidateError(
+            f"REFUSED: this device pins require_complete_display but no display-completeness verdict was computed for {what}",
+            code="display_incomplete",
+        )
+    if not completeness.complete:
+        raise DeviceValidateError(
+            f"REFUSED: this device pins require_complete_display; {what} refused because the briefing does not show "
+            f"everything it binds: {', '.join(completeness.reason_codes())}",
+            code="display_incomplete",
+            details={"display_incomplete_reasons": list(completeness.reason_codes())},
+        )
+
+
+def _render_change_briefing_ex(
+    vc: _VerifiedRelease,
+    *,
+    baseline_goal: dict[str, Any] | None,
+    diff: dict[str, Any] | None,
+    ceremony_class: str,
+    is_readoption: bool = False,
+    updates_recovery_owners: bool = False,
+    briefing_format_version: int = 2,
+) -> tuple[dict[str, Any], str, Any]:
+    """`render_change_briefing` plus the canonical `DisplayCompleteness` verdict (`None` if not computed: v<11 and unpinned)."""
+    display_gaps: list[tuple[str, str, int]] = []
     is_first = baseline_goal is None
     baseline_sha = _AE.canonical_sha256(baseline_goal) if baseline_goal is not None else None
     proposed_sha = _AE.canonical_sha256(vc.goal_doc)
@@ -11230,6 +11318,10 @@ def render_change_briefing(
                         }
                         for eid in sorted(kind_map.keys()):
                             entry_lines.append(f"  + [initial] {dom_name}/{kind_name}:{eid}")
+                    else:
+                        display_gaps.append(("entry_non_renderable", "initial", 1))
+            else:
+                display_gaps.append(("entry_non_renderable", "initial", 1))
             scope_domains[dom_name] = {
                 "coverage": dom_obj.get("coverage"),
                 "entries": dom_entries,
@@ -11251,21 +11343,30 @@ def render_change_briefing(
             summary_lines.append(
                 f"Not-yet-migrated domains ({len(not_migrated_domains)}): {', '.join(not_migrated_domains)}"
             )
-        summary_lines.extend(entry_lines[:64])
-        if len(entry_lines) > 64:
-            summary_lines.append(f"  ... ({len(entry_lines) - 64} more initial entry/entries)")
+        summary_lines.extend(entry_lines[:BRIEFING_MAX_INITIAL_ENTRY_LINES])
+        if len(entry_lines) > BRIEFING_MAX_INITIAL_ENTRY_LINES:
+            summary_lines.append(
+                f"  ... ({len(entry_lines) - BRIEFING_MAX_INITIAL_ENTRY_LINES} more initial entry/entries)"
+            )
+            display_gaps.append(
+                ("entry_cap_exceeded", "initial", len(entry_lines) - BRIEFING_MAX_INITIAL_ENTRY_LINES)
+            )
     elif diff is not None:
         hunks = diff.get("hunks", {})
         cov = diff.get("coverage_changes", {})
         hunk_items: list[str] = []
-        if isinstance(hunks, Mapping):
+        if not isinstance(hunks, Mapping):
+            display_gaps.append(("entry_non_renderable", "hunks", 1))
+        else:
             for dom_name in sorted(hunks.keys()):
                 dom_map = hunks[dom_name]
                 if not isinstance(dom_map, Mapping):
+                    display_gaps.append(("entry_non_renderable", "hunks", 1))
                     continue
                 for kind_name in sorted(dom_map.keys()):
                     kind_map = dom_map[kind_name]
                     if not isinstance(kind_map, Mapping):
+                        display_gaps.append(("entry_non_renderable", "hunks", 1))
                         continue
                     for eid in sorted(kind_map.keys()):
                         entry_diff = kind_map[eid]
@@ -11276,10 +11377,29 @@ def render_change_briefing(
                         else:
                             op = "change"
                         hunk_items.append(f"  - [{op}] {dom_name}/{kind_name}:{eid}")
+        cov_items: list[str] = []
+        if not isinstance(cov, Mapping):
+            display_gaps.append(("entry_non_renderable", "coverage", 1))
+            cov = {}
+        for cov_dom in sorted(cov.keys()):
+            cov_change = cov[cov_dom]
+            if (
+                isinstance(cov_change, Mapping)
+                and isinstance(cov_change.get("old"), str)
+                and isinstance(cov_change.get("new"), str)
+            ):
+                cov_items.append(f"  - [coverage] {cov_dom}: {cov_change['old']} -> {cov_change['new']}")
+            else:
+                display_gaps.append(("entry_non_renderable", "coverage", 1))
         summary_lines.append(f"Authoritative diff: {len(hunk_items)} hunk(s), {len(cov)} coverage change(s)")
-        summary_lines.extend(hunk_items[:32])
-        if len(hunk_items) > 32:
-            summary_lines.append(f"  ... ({len(hunk_items) - 32} more hunk(s))")
+        summary_lines.extend(hunk_items[:BRIEFING_MAX_HUNK_LINES])
+        if len(hunk_items) > BRIEFING_MAX_HUNK_LINES:
+            summary_lines.append(f"  ... ({len(hunk_items) - BRIEFING_MAX_HUNK_LINES} more hunk(s))")
+            display_gaps.append(("entry_cap_exceeded", "hunks", len(hunk_items) - BRIEFING_MAX_HUNK_LINES))
+        summary_lines.extend(cov_items[:BRIEFING_MAX_COVERAGE_LINES])
+        if len(cov_items) > BRIEFING_MAX_COVERAGE_LINES:
+            summary_lines.append(f"  ... ({len(cov_items) - BRIEFING_MAX_COVERAGE_LINES} more coverage change(s))")
+            display_gaps.append(("entry_cap_exceeded", "coverage", len(cov_items) - BRIEFING_MAX_COVERAGE_LINES))
     goal_sv = int(vc.goal_doc["schema_version"])
     # M7/M10: For cross-version body-changing re-adoption (e.g. v9 -> v11), compute a deterministic, bounded
     # display-only old/new structural diff so changed commands, execution identities, and top-level fields are
@@ -11427,6 +11547,9 @@ def render_change_briefing(
             summary_lines.append(
                 f"  [readoption-omitted] {omitted_entry_changes_ro} of {total_entry_changes_ro} changed entries omitted due to display budget"
             )
+            display_gaps.append(("readoption_omitted", "readoption", omitted_entry_changes_ro))
+        if ro_any_field_trunc:
+            display_gaps.append(("readoption_truncated", "readoption", 1))
         readoption_scope = {
             "display_only": True,
             "old_schema_version": int(baseline_goal["schema_version"]),
@@ -11441,6 +11564,7 @@ def render_change_briefing(
         }
 
     v11_annotations: dict[str, Any] | None = None
+    completeness: Any = None
     if goal_sv >= 11:
         if vc.state_dir is None:
             raise DeviceValidateError("REFUSED: v11 briefing requires verified state_dir", code="internal_error")
@@ -11452,10 +11576,15 @@ def render_change_briefing(
                 proposed_goal=vc.goal_doc,
                 diff=diff,
                 quarantined=vc.v11_quarantined,
+                extra_display_gaps=tuple(display_gaps),
             )
+            # The stage-4 verdict already merges this renderer's own gaps; read the single canonical object back.
+            completeness = _get_v11_contract().DisplayCompleteness.from_doc(v11_annotations["display_completeness"])
         except Exception as exc:
             raise _map_v11_stage4_error(exc) from exc
         summary_lines.extend(v11_summary)
+    elif vc.cfg.require_complete_display:
+        completeness = _get_v11_contract().DisplayCompleteness.of(display_gaps)
 
     briefing_doc: dict[str, Any] = {
         "schema_version": goal_sv,
@@ -11483,7 +11612,7 @@ def render_change_briefing(
     if briefing_format_version >= 2:
         briefing_doc["is_readoption"] = bool(is_readoption)
         briefing_doc["updates_recovery_owners"] = bool(updates_recovery_owners)
-    return briefing_doc, _AE.canonical_sha256(briefing_doc)
+    return briefing_doc, _AE.canonical_sha256(briefing_doc), completeness
 
 
 def _extract_baseline_roles_or_empty(goal_doc: dict[str, Any], host_key: str) -> dict[str, str]:
@@ -11629,6 +11758,7 @@ def preview_release(
     disallow_simulated_anchor: bool = False,
     disallow_standing_grants: bool = False,
     require_briefing_sha256: bool = False,
+    require_complete_display: bool = False,
 ) -> dict[str, Any]:
     """Read-only Step 9 preview. Skip nonce issuance and anchor authority-pin write checks.
 
@@ -11659,6 +11789,7 @@ def preview_release(
             disallow_simulated_anchor=disallow_simulated_anchor,
             disallow_standing_grants=disallow_standing_grants,
             require_briefing_sha256=require_briefing_sha256,
+            require_complete_display=require_complete_display,
         )
         try:
             _TUF.verify_root_chain(bootstrap_root_bytes, root_updates=(), now=now)
@@ -11675,6 +11806,7 @@ def preview_release(
             or disallow_simulated_anchor
             or disallow_standing_grants
             or require_briefing_sha256
+            or require_complete_display
         ):
             raise DeviceValidateError(
                 "REFUSED: bootstrap preview settings require an explicit trusted bootstrap root",
@@ -11991,7 +12123,7 @@ def _propose_or_preview_release(
                 is_readoption=is_readoption,
                 is_per_change=True,
             )
-            briefing_doc, briefing_sha = render_change_briefing(
+            briefing_doc, briefing_sha, display_completeness = _render_change_briefing_ex(
                 vc,
                 baseline_goal=baseline_goal,
                 diff=diff,
@@ -11999,6 +12131,8 @@ def _propose_or_preview_release(
                 is_readoption=is_readoption,
                 updates_recovery_owners=updates_recovery_owners,
             )
+            # N6/E10 (#204): on a pinned device never emit an approvable briefing (or issue a nonce for one) whose display is incomplete.
+            _require_complete_display(vc.cfg, display_completeness, what="propose / preview of this release")
             nonce = None
             if not preview_only:
                 # R9 H2 + H2: Commit exact release & recovery-owner transition binding directly inside the anchored ReplayStore nonce entry!
@@ -12269,7 +12403,7 @@ def accept_release(
                             except _AE.EnforcementError as exc:
                                 raise _map_enforcement_error(exc) from exc
 
-                        _exp_brief, expected_briefing_sha = render_change_briefing(
+                        _exp_brief, expected_briefing_sha, exp_completeness = _render_change_briefing_ex(
                             vc,
                             baseline_goal=vc.prior_goal_doc,
                             diff=authoritative_diff,
@@ -12277,6 +12411,11 @@ def accept_release(
                             is_readoption=is_readoption,
                             updates_recovery_owners=update_pinned_owners,
                         )
+                        # N6/E10 (#204): the device independently re-renders the briefing from the verified release and its
+                        # own baseline and refuses to activate on an incomplete display, even when the signed
+                        # `briefing_sha256` matches the (abbreviated) briefing bytes. Rejecting is always allowed.
+                        if rec_shape["verdict"] == "accept":
+                            _require_complete_display(vc.cfg, exp_completeness, what="accept of this release")
                         # R9 H2: Check anchored release_binding mode (`is_readoption` & `updates_recovery_owners`),
                         # then signed `briefing_sha256`, then full release identity BEFORE reservation!
                         out_nonces = snap_before.get("outstanding_nonces", {})
@@ -12344,12 +12483,13 @@ def accept_release(
                         )
                     except _AE.EnforcementError as exc:
                         raise _map_enforcement_error(exc) from exc
-                    _st_brief, exp_st_brief_sha = render_change_briefing(
+                    _st_brief, exp_st_brief_sha, st_completeness = _render_change_briefing_ex(
                         vc,
                         baseline_goal=vc.prior_goal_doc,
                         diff=authoritative_diff,
                         ceremony_class=st_cc,
                     )
+                    _require_complete_display(vc.cfg, st_completeness, what="standing display confirmation")
                     if not hmac.compare_digest(briefing_sha256, exp_st_brief_sha):
                         raise DeviceValidateError(
                             "REFUSED: acknowledged briefing_sha256 does not match authoritative briefing for this held release",
@@ -12800,12 +12940,13 @@ def render_hold_briefing_for_device(
                     )
                 except _AE.EnforcementError as exc:
                     raise _map_enforcement_error(exc) from exc
-            briefing_doc, briefing_sha = render_change_briefing(
+            briefing_doc, briefing_sha, hold_completeness = _render_change_briefing_ex(
                 vc,
                 baseline_goal=vc.prior_goal_doc,
                 diff=diff,
                 ceremony_class=ceremony_class,
             )
+            _require_complete_display(vc.cfg, hold_completeness, what="hold-window briefing")
             return {
                 **vc.result_base,
                 "status": "hold_briefing",
@@ -12901,12 +13042,13 @@ def confirm_hold_display_for_device(
                     )
                 except _AE.EnforcementError as exc:
                     raise _map_enforcement_error(exc) from exc
-            briefing_doc, expected_briefing_sha = render_change_briefing(
+            briefing_doc, expected_briefing_sha, confirm_completeness = _render_change_briefing_ex(
                 vc,
                 baseline_goal=vc.prior_goal_doc,
                 diff=diff,
                 ceremony_class=ceremony_class,
             )
+            _require_complete_display(vc.cfg, confirm_completeness, what="hold display confirmation")
             if not hmac.compare_digest(briefing_sha256, expected_briefing_sha):
                 raise DeviceValidateError(
                     "REFUSED: acknowledged briefing_sha256 does not match authoritative briefing for this held release",
@@ -13038,13 +13180,14 @@ def complete_hold_for_device(
                 hold_entry = snap_hold.get("pending_holds", {}).get(proposed_sha)
                 stored_db = hold_entry.get("display_binding") if isinstance(hold_entry, dict) else None
                 stored_hid = hold_entry.get("hold_id") if isinstance(hold_entry, dict) else None
-                _exp_brief_v2, expected_briefing_sha_v2 = render_change_briefing(
+                _exp_brief_v2, expected_briefing_sha_v2, hold_done_completeness = _render_change_briefing_ex(
                     vc,
                     baseline_goal=vc.prior_goal_doc,
                     diff=authoritative_diff,
                     ceremony_class=ceremony_class,
                     briefing_format_version=2,
                 )
+                _require_complete_display(vc.cfg, hold_done_completeness, what="hold completion")
                 expected_display_binding = _build_hold_display_binding(
                     vc,
                     briefing_sha256=expected_briefing_sha_v2,
@@ -23459,6 +23602,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="N2: pin this device to require briefing_sha256 on every v11 per-change accept (including ordinary)",
     )
+    p_init.add_argument(
+        "--require-complete-display",
+        action="store_true",
+        help="N6/E10: pin this device to refuse any briefing whose display-completeness verdict is incomplete (propose and accept)",
+    )
     p_init.add_argument("--now", default=None)
 
     p_cfg = sub.add_parser(
@@ -23536,6 +23684,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             p.add_argument("--disallow-simulated-anchor", action="store_true", help="Bootstrap preview of an N1-pinned device")
             p.add_argument("--disallow-standing-grants", action="store_true", help="Bootstrap preview of an E4-pinned device")
             p.add_argument("--require-briefing-sha256", action="store_true", help="Bootstrap preview of an N2-pinned device")
+            p.add_argument(
+                "--require-complete-display", action="store_true", help="Bootstrap preview of an N6/E10-pinned device"
+            )
         if cname == "accept":
             p.add_argument("--record", type=Path, required=True, help="Signed approval record JSON file")
             p.add_argument("--display-confirmed", action="store_true")
@@ -23772,6 +23923,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 disallow_simulated_anchor=bool(args.disallow_simulated_anchor),
                 disallow_standing_grants=bool(args.disallow_standing_grants),
                 require_briefing_sha256=bool(args.require_briefing_sha256),
+                require_complete_display=bool(args.require_complete_display),
             )
             print(json.dumps(rep, sort_keys=True))
             return EXIT_OK
@@ -23840,6 +23992,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     disallow_simulated_anchor=bool(args.disallow_simulated_anchor),
                     disallow_standing_grants=bool(args.disallow_standing_grants),
                     require_briefing_sha256=bool(args.require_briefing_sha256),
+                    require_complete_display=bool(args.require_complete_display),
                 )
             elif args.cmd == "propose":
                 rep = propose_release(
