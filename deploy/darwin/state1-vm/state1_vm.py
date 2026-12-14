@@ -3710,6 +3710,46 @@ for p in sys.argv[1:]:
         out[p] = {"kind": "other"}
 print(json.dumps(out, sort_keys=True))
 """
+# Recursive, no-follow manifest of a DISPOSABLE tree (the scratch state dir and its scratch anchor) for the zero-write
+# proofs: EVERY descendant (regular file, directory, symlink or special file) records its path, file type (`S_IFMT`), mode,
+# numeric uid/gid and owner/group names, plus size and SHA-256 (regular file), the link target (symlink, never followed) or
+# the device number (special file). Never pointed at live capsule paths (those use the shallow `WAVE4A_SNAPSHOT_PY`). The
+# entry set itself is part of the evidence, so an added, removed or retyped descendant changes the manifest just like a
+# rewritten nested file or a link whose ownership alone changed.
+WAVE4A_TREE_SNAPSHOT_PY = """\
+import grp, hashlib, json, os, pwd, stat, sys
+out = {}
+def note(p):
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        out[p] = None
+        return
+    who = {"owner": str(st.st_uid), "group": str(st.st_gid)}
+    try:
+        who = {"owner": pwd.getpwuid(st.st_uid).pw_name, "group": grp.getgrgid(st.st_gid).gr_name}
+    except KeyError:
+        pass
+    meta = dict(
+        ftype=format(stat.S_IFMT(st.st_mode), "o"), mode=format(stat.S_IMODE(st.st_mode), "o"),
+        uid=st.st_uid, gid=st.st_gid, **who,
+    )
+    if stat.S_ISLNK(st.st_mode):
+        out[p] = dict(kind="link", target=os.readlink(p), **meta)
+    elif stat.S_ISREG(st.st_mode):
+        with open(p, "rb") as fh:
+            digest = hashlib.sha256(fh.read()).hexdigest()
+        out[p] = dict(kind="file", size=st.st_size, sha256=digest, **meta)
+    elif stat.S_ISDIR(st.st_mode):
+        out[p] = dict(kind="dir", **meta)
+        for name in sorted(os.listdir(p)):
+            note(os.path.join(p, name))
+    else:
+        out[p] = dict(kind="other", rdev=st.st_rdev, **meta)
+for root in sys.argv[1:]:
+    note(root)
+print(json.dumps(out, sort_keys=True))
+"""
 # `accept` that exits 73 at the validator's own "before HWM commit" point, after the prepared generation is
 # fully populated (74 if no populated `.prepared-*` slot exists): an uncommitted pre-activation interruption.
 WAVE4A_INTERRUPTER_PY = """\
@@ -3826,10 +3866,26 @@ def wave4a_snapshot(
     return doc
 
 
+def wave4a_tree_snapshot(ctx: Ctx, t: vmssh.Target, roots: list[str]) -> dict[str, dict[str, object] | None]:
+    """One round trip: a recursive no-follow manifest of every descendant of each (disposable) root; the roots must be keys."""
+    r = rssh(ctx, t, [GUEST_PYTHON, "-I", "-S", "-c", WAVE4A_TREE_SNAPSHOT_PY, *roots])
+    if r.rc != 0:
+        raise StepFail(f"guest tree snapshot failed (rc {r.rc}): {clip(r.stderr or r.stdout, 300)}")
+    doc = _parse_v11_json(r.stdout, label="wave4a guest tree snapshot")
+    if not set(roots) <= set(doc):
+        raise StepFail(f"guest tree snapshot lacks its roots: {sorted(doc)[:5]!r}")
+    return doc
+
+
 def wave4a_json_ok(r: Result, *, label: str) -> dict:
     if r.rc != 0:
         raise StepFail(f"{label} failed (rc {r.rc}): {clip(r.stderr or r.stdout, 400)}")
     return _parse_v11_json(r.stdout, label=label)
+
+
+def wave4a_allowlist_bytes(doc: dict) -> bytes:
+    """Canonical JSON bytes of a pilot-allowlist document (the guest `wave4a_allowlist.json`)."""
+    return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
 def wave4a_refusal(r: Result, *, label: str, code: str) -> dict:
@@ -3840,6 +3896,19 @@ def wave4a_refusal(r: Result, *, label: str, code: str) -> dict:
     if err.get("status") != "refused" or err.get("code") != code:
         raise StepFail(f"{label} must be refused with {code!r} (rc {r.rc}, got {clip(json.dumps(err), 300)})")
     return err
+
+
+def wave4a_nested_pilot_codes(doc: object) -> set[str]:
+    """Every nested typed pilot code (`ledger_unreadable`, ...) in a refusal `details` mapping or a doctor findings list."""
+    out: set[str] = set()
+    if isinstance(doc, dict):
+        for v in doc.get("pilot_allowlist_violations") or []:
+            if isinstance(v, dict) and isinstance(v.get("code"), str):
+                out.add(v["code"])
+    elif isinstance(doc, list):
+        for f in doc:
+            out |= wave4a_nested_pilot_codes(f)
+    return out
 
 
 @dataclass
@@ -3911,7 +3980,8 @@ def wave4a_assert_same(
     *,
     label: str,
 ) -> None:
-    diffs = [f"{k}: {before[k]!r} -> {after[k]!r}" for k in sorted(before) if before[k] != after[k]]
+    # the union of keys: a path that APPEARED (a recursive manifest gains keys) is a mutation too, not just a changed one
+    diffs = [f"{k}: {before.get(k)!r} -> {after.get(k)!r}" for k in sorted(set(before) | set(after)) if before.get(k) != after.get(k)]
     if diffs:
         raise StepFail(f"{label} mutated live state: {clip('; '.join(diffs), 300)}")
 
@@ -4266,13 +4336,41 @@ def run_wave4a_capsule_steps(
         post = wave4a_snapshot(ctx, t, tracked)
         wave4a_assert_same(pre, post, label="signed dry-run")
         assert_absent([state], label="signed dry-run must not create the live capsule state dir")
+        # N6/E10 negative fixture: the UNPINNED scratch device proposes the oversize release, so its genuine briefing
+        # digest (the digest of an INCOMPLETE display) is known; a record that carries it is correctly hashed.
+        inc_name = wp.INCOMPLETE_RELEASE_NAME
+        inc_prop = wave4a_json_ok(
+            run_wave4a_validator(
+                ctx,
+                t,
+                stage,
+                [
+                    "propose",
+                    "--state-dir",
+                    scratch,
+                    "--release-dir",
+                    f"{stage}/releases/{inc_name}",
+                    *confirmed,
+                ],
+            ),
+            label=f"{inc_name} scratch propose (unpinned)",
+        )
+        if not isinstance(inc_prop.get("briefing_sha256"), str) or not isinstance(inc_prop.get("nonce"), str):
+            raise StepFail(f"{inc_name} scratch propose returned no briefing digest: {clip(json.dumps(inc_prop), 300)}")
         rm_scratch = rssh(
             ctx, t, ["/bin/sh", "-c", WAVE4A_PREP_RM_SH, "sh", scratch, scratch_anchor]
         )
         if rm_scratch.rc != 0:
             raise StepFail(f"failed to remove scratch state (rc {rm_scratch.rc})")
 
-        # Live capsule state dir, with the N2 and E4 device pins set at init.
+        # Live capsule state dir, with THREE boolean device pins plus the allowlist file set at init: N2
+        # `--require-briefing-sha256`, E4 `--disallow-standing-grants`, N6/E10 `--require-complete-display` and E1/E9
+        # `--pilot-allowlist` (the capsule's own destinations, `wave4a_allowlist.json`). Real U2a pins all FOUR boolean flags
+        # (N1 `--disallow-simulated-anchor` too); this single-volume Tart VM omits N1 because it runs the harness with
+        # `TENDCF_ALLOW_SIMULATED_ANCHOR=1`. Missing any pin set here fails this step.
+        allow_doc = wp.capsule_pilot_allowlist_doc()
+        allow_path = f"{stage}/wave4a_allowlist.json"
+        write_guest_user_file(ctx, t, allow_path, wave4a_allowlist_bytes(allow_doc))
         init_doc = wave4a_json_ok(
             run_wave4a_validator(
                 ctx,
@@ -4287,6 +4385,9 @@ def run_wave4a_capsule_steps(
                     anchor,
                     "--require-briefing-sha256",
                     "--disallow-standing-grants",
+                    "--require-complete-display",
+                    "--pilot-allowlist",
+                    allow_path,
                 ],
             ),
             label="live capsule init",
@@ -4295,10 +4396,14 @@ def run_wave4a_capsule_steps(
             init_doc.get("status") != "initialized"
             or init_doc.get("require_briefing_sha256") is not True
             or init_doc.get("disallow_standing_grants") is not True
+            or init_doc.get("require_complete_display") is not True
+            or init_doc.get("pilot_allowlist") != allow_doc
             or init_doc.get("max_schema_version") != 11
             or init_doc.get("expected_supervisor") != "launchd"
         ):
-            raise StepFail(f"live init did not pin N2/E4/schema/supervisor: {clip(json.dumps(init_doc), 300)}")
+            raise StepFail(
+                f"live init did not pin N2/E4/N6/E1+E9/schema/supervisor: {clip(json.dumps(init_doc), 300)}"
+            )
 
         prop = propose("rel1", confirm=True)
         if prop.get("ceremony_class") != "baseline" or prop.get("new_version") != 1:
@@ -4348,11 +4453,110 @@ def run_wave4a_capsule_steps(
             label="E4 enroll-nonce",
             code="standing_grants_disallowed",
         )
-        wave4a_assert_same(gate_before, wave4a_snapshot(ctx, t, tracked), label="N2/E4 gate probes")
+        # N6/E10 `--require-complete-display`: a correctly hashed but INCOMPLETE display is refused. Proposing the oversize
+        # release is refused before any nonce is issued, and so is a record that binds its REAL (scratch-computed)
+        # briefing_sha256 (the digest matches; the display it hashes is truncated).
+        wave4a_refusal(
+            run_wave4a_validator(
+                ctx,
+                t,
+                stage,
+                [
+                    "propose",
+                    "--state-dir",
+                    state,
+                    "--release-dir",
+                    f"{stage}/releases/{inc_name}",
+                    *confirmed,
+                ],
+            ),
+            label="N6 incomplete display propose",
+            code="display_incomplete",
+        )
+        inc_path = f"{stage}/rec-n6-incomplete.json"
+        write_guest_user_file(ctx, t, inc_path, sign(inc_prop, 1))
+        wave4a_refusal(
+            run_wave4a_validator(ctx, t, stage, accept_args(inc_name, inc_path, confirm=True)),
+            label="N6 correctly hashed incomplete display",
+            code="display_incomplete",
+        )
+        wave4a_assert_same(gate_before, wave4a_snapshot(ctx, t, tracked), label="N2/E4/N6 gate probes")
+        assert_absent([f"{state}/blobs", f"{state}/generations"], label="refused gate probes stage no payload")
+
+        # E1/E9: the pin refuses everything outside the capsule. Each negative runs on its own ISOLATED scratch state dir
+        # (the live allowlist is fixed): an allowlist that omits a destination the signed release declares, omits its kind,
+        # names another owner, an out-of-allowlist signed `state: absent` removal, and allowlists that name E9 paths.
+        def fresh_scratch() -> None:
+            rm = rssh(ctx, t, ["/bin/sh", "-c", WAVE4A_PREP_RM_SH, "sh", scratch, scratch_anchor])
+            if rm.rc != 0:
+                raise StepFail(f"failed to remove scratch state (rc {rm.rc})")
+
+        def scratch_init_with(doc_bytes: bytes, name: str) -> Result:
+            path = f"{stage}/{name}.json"
+            write_guest_user_file(ctx, t, path, doc_bytes)
+            return run_wave4a_validator(
+                ctx,
+                t,
+                stage,
+                ["init", "--state-dir", scratch, *base_init, "--rollback-anchor", scratch_anchor, "--pilot-allowlist", path],
+            )
+
+        pilot_cases = (
+            ("omitted destination", wp.capsule_pilot_allowlist_doc(drop_prefix=wp.cap.HOOK_LINK_REL), "rel1"),
+            ("omitted kind", wp.capsule_pilot_allowlist_doc(drop_kind="symlink"), "rel1"),
+            ("wrong owner", wp.capsule_pilot_allowlist_doc(owner="pilotother"), "rel1"),
+            ("out-of-allowlist signed absent removal", wp.capsule_pilot_allowlist_doc(drop_prefix=wp.cap.HELPER_REL), "rel3"),
+        )
+        for label, doc, release in pilot_cases:
+            fresh_scratch()
+            wave4a_json_ok(
+                scratch_init_with(wave4a_allowlist_bytes(doc), "wave4a_allowlist_neg"), label=f"pilot negative init ({label})"
+            )
+            # the WHOLE disposable scratch tree and anchor, recursively and without following links: a rewritten nested file
+            # (staging/quarantine/rejects), an added approval file or a new lock anywhere under them changes the manifest
+            neg_paths = [scratch, scratch_anchor]
+            neg_before = wave4a_tree_snapshot(ctx, t, neg_paths)
+            wave4a_refusal(
+                run_wave4a_validator(
+                    ctx,
+                    t,
+                    stage,
+                    ["propose", "--state-dir", scratch, "--release-dir", f"{stage}/releases/{release}", *confirmed],
+                ),
+                label=f"E1/E9 {label}",
+                code="pilot_allowlist_violation",
+            )
+            wave4a_assert_same(
+                neg_before,
+                wave4a_tree_snapshot(ctx, t, neg_paths),
+                label=f"E1/E9 {label} (zero writes)",
+            )
+        for label, key, prefix in (
+            ("E9 .ssh", "allowed_dest_prefixes", ".ssh"),
+            ("E9 ancestor .claude", "allowed_dest_prefixes", ".claude"),
+            ("E9 case variant", "allowed_dest_prefixes", ".SSH/authorized_keys"),
+            ("glob in an owned destination", "allowed_dest_prefixes", ".claude/skills/paseo-x*"),
+            ("E9 writer glob", "allowed_writer_patterns", ".ssh/auth*"),
+            ("E9 absent-only path", "allowed_absent_prefixes", ".zshrc"),
+        ):
+            fresh_scratch()
+            bad = wp.capsule_pilot_allowlist_doc()
+            bad[key] = sorted([*bad.get(key, []), prefix])
+            wave4a_refusal(
+                scratch_init_with(wave4a_allowlist_bytes(bad), "wave4a_allowlist_e9"),
+                label=f"E9 allowlist init ({label})",
+                code="usage_error",
+            )
+        fresh_scratch()
+        assert_absent([scratch, scratch_anchor], label="E1/E9 negatives leave no scratch state")
+        wave4a_assert_same(gate_before, wave4a_snapshot(ctx, t, tracked), label="E1/E9 negative probes leave the live capsule untouched")
         return (
             f"staged {stage}; signed verify + apply --dry-run (scratch state dir, status dry_run) left the live "
-            f"state dir absent and every capsule path untouched; live init pins N2+E4; rel1 proposed (baseline); "
-            f"refused: missing_briefing_sha256, briefing_sha256_mismatch, standing_grants_disallowed"
+            f"state dir absent and every capsule path untouched; live init pins N2+E4+N6 plus the E1/E9 allowlist (3 boolean "
+            f"pins + wave4a_allowlist.json; N1 omitted on the single-volume VM); rel1 proposed (baseline); "
+            f"refused: missing_briefing_sha256, briefing_sha256_mismatch, standing_grants_disallowed, "
+            f"display_incomplete (propose + correctly hashed accept), pilot_allowlist_violation "
+            f"({len(pilot_cases)} cases, zero writes), E9 allowlists refused at init"
         )
 
     # ------------------------------------------------------------ w2
@@ -4540,7 +4744,10 @@ def run_wave4a_capsule_steps(
             wave4a_assert_same(base, wave4a_snapshot(ctx, t, tracked), label=f"{label}: restore")
             doctor_clean(f"{label}: doctor after restore")
 
-        # 1. managed-links.tsv corruption: doctor refuses (integrity), nothing is rewritten.
+        # 1. managed-links.tsv corruption: W1 pinned the E1/E9 allowlist on this live state, so an unreadable ledger (which can no
+        # longer bound the sweep) is a typed `pilot_allowlist_violation` with the nested `ledger_unreadable`, in BOTH `doctor`
+        # (integrity; the pilot finding and the stage-4 error / skipped-checks marker are kept together) and `apply-user`
+        # (zero writes). The unpinned `ledger_corrupt` path is covered by the host-side suites, not by this pinned canary.
         rows = good_ledger.splitlines()
         cols = rows[1].split("\t")
         bad_ledger = "\n".join([rows[0], "\t".join(cols[:5]), *rows[2:]]) + "\n"
@@ -4548,13 +4755,24 @@ def run_wave4a_capsule_steps(
         planted = wave4a_snapshot(ctx, t, tracked)
         d1 = wave4a_doctor(ctx, t, stage, state)
         wave4a_assert_same(planted, wave4a_snapshot(ctx, t, tracked), label="doctor on corrupt ledger")
-        if d1.rc != 1 or d1.status != "refused" or d1.codes != ["ledger_corrupt"] or d1.halt != "integrity":
-            raise StepFail(f"ledger corruption: doctor must refuse ledger_corrupt/integrity, got {d1.rc} {d1.codes} {d1.halt!r}")
-        refused_apply_user("apply-user on corrupt ledger", "ledger_corrupt")
+        if (
+            d1.rc != 1
+            or d1.status != "findings"
+            or d1.codes != ["integrity_error", "pilot_allowlist_violation"]
+            or d1.halt != "integrity"
+            or "ledger_unreadable" not in wave4a_nested_pilot_codes(d1.doc.get("findings"))
+        ):
+            raise StepFail(
+                "ledger corruption: doctor must report pilot_allowlist_violation (nested ledger_unreadable) + the stage "
+                f"error as integrity, got {d1.rc} {d1.status!r} {d1.codes} {d1.halt!r}: {clip(json.dumps(d1.doc), 300)}"
+            )
+        err1 = refused_apply_user("apply-user on corrupt ledger", "pilot_allowlist_violation")
+        if "ledger_unreadable" not in wave4a_nested_pilot_codes(err1.get("details")):
+            raise StepFail(f"apply-user on corrupt ledger lacks the nested ledger_unreadable: {clip(json.dumps(err1), 300)}")
         wave4a_assert_same(planted, wave4a_snapshot(ctx, t, tracked), label="doctor/apply-user on corrupt ledger")
         write_guest_user_file(ctx, t, ledger_path, good_ledger.encode("utf-8"))
         restored("fixture 1")
-        ops.append("1 ledger_corrupt -> halt integrity")
+        ops.append("1 ledger corruption -> pilot_allowlist_violation (ledger_unreadable) -> halt integrity")
 
         # 2. redirected managed symlink (refused, never clobbered), then a dangling one inside generations (repaired).
         for cmd in (

@@ -2837,10 +2837,15 @@ class ManagedLinkRow:
 
 def read_managed_links_ledger(state_dir: Path) -> list[ManagedLinkRow]:
     """Read `<state_dir>/managed-links.tsv` strictly via pinned `state_dfd` (empty list if absent)."""
-    ledger_path = state_dir / "managed-links.tsv"
-    if not os.path.lexists(os.fspath(ledger_path)):
-        return []
-    state_dfd, _st, _mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
+    # No `lexists` shortcut (a path probe follows the very symlinks the pinned dirfd walk refuses): open the pinned
+    # `state_dfd` and treat ONLY `FileNotFoundError` (a missing state dir during a bootstrap preview, or a missing ledger
+    # file) as "no rows". Every other failure (a symlinked or untrusted component, an I/O error) fails closed.
+    try:
+        state_dfd, _st, _mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
+    except V11Stage4Error as exc:
+        if isinstance(exc.__cause__, FileNotFoundError):
+            return []
+        raise
     try:
         try:
             raw = _read_regular_file_at_dfd(state_dfd, "managed-links.tsv", max_bytes=MAX_MANAGED_LINKS_BYTES)
@@ -3329,7 +3334,8 @@ def _load_claim_slot_meta(slot_dfd: int, slot_name: str) -> dict[str, Any]:
     try:
         meta_raw = _read_regular_file_at_dfd(slot_dfd, "meta.json", max_bytes=8192, label=f"claims/{slot_name}/meta.json")
         meta = json.loads(meta_raw.decode("utf-8"))
-    except (OSError, ValueError, V11Stage4Error) as exc:
+    except (OSError, ValueError, RecursionError, V11Stage4Error) as exc:
+        # `RecursionError`: deeply nested JSON inside the 8192-byte cap must fail closed, not leak `internal_error`.
         raise V11Stage4Error(
             f"interrupted claim {slot_name!r} has missing or corrupt meta.json: {exc}",
             code="pending_claim_recovery_required",
@@ -4231,6 +4237,112 @@ def _preflight_pending_claim_dests(state_dir: Path) -> list[str]:
             os.close(claims_dfd)
         os.close(state_dfd)
     return dests
+
+
+@dataclass(frozen=True)
+class PendingClaim:
+    """One interrupted `claims/claim-*` slot in the `claimed` shape, as `inspect_pending_claims_readonly` reports it."""
+
+    slot: str
+    dest_path: str
+    owner: str
+    domain: str
+    expected_kind: str
+    removal_intent: str
+    entry_kind: str = ""  # actual no-follow kind of the slot's `entry` leaf: "file" | "symlink"
+
+
+def inspect_pending_claims_readonly(state_dir: Path) -> tuple[list[PendingClaim], list[str]]:
+    """E1/E9: STRICTLY READ-ONLY inventory of the interrupted claims that `_reconcile_interrupted_claims` would act on.
+
+    Returns `(claims, unreadable)`. Reconciliation can RESTORE a claimed leaf at its recorded `dest_path` (a present write at
+    a destination neither the active goal nor the ledger need name), so a pinned pilot device bounds every pending claim
+    BEFORE any recovery runs. Nothing is created, unlinked, renamed, locked or `fchmod`ed: the state directory is walked
+    with the pinned no-follow dirfd, and ONLY `FileNotFoundError` (on `claims/` itself) is "no claims". Every other defect
+    (an untrusted directory, an I/O error, an unreadable or malformed `meta.json`, a slot that is neither empty, a
+    pre-claim stage nor a well-formed claim, an unexpected `claims/` child, a non-string `owner`) is reported in
+    `unreadable` as a human-readable reason; the caller refuses on it (`claim_unreadable`) rather than treating it as "no
+    claim". Provably empty and pre-claim slots recover without touching any destination and are not listed.
+    """
+    claims: list[PendingClaim] = []
+    unreadable: list[str] = []
+    try:
+        state_dfd, state_st, state_mnt = _open_trusted_root_dfd(state_dir, label="state_dir")
+    except (V11Stage4Error, OSError) as exc:
+        return claims, [f"cannot open state_dir: {exc}"]
+    claims_dfd: int | None = None
+    try:
+        try:
+            os.lstat("claims", dir_fd=state_dfd)
+        except FileNotFoundError:
+            return claims, unreadable
+        except OSError as exc:
+            return claims, [f"cannot inspect claims directory: {exc}"]
+        try:
+            claims_dfd, _cst = _open_or_create_subdir_at_dfd(
+                state_dfd, "claims", mode=0o700, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt,
+                label="claims", create=False,
+            )
+            names = sorted(os.listdir(claims_dfd))
+        except (V11Stage4Error, OSError) as exc:
+            return claims, [f"cannot open or list claims directory: {exc}"]
+        for name in names:
+            if _LEGACY_PARENT_STAGE_NAME_RE.fullmatch(name) is not None:
+                continue
+            if not name.startswith("claim-"):
+                unreadable.append(f"unexpected entry {name!r} in claims directory")
+                continue
+            slot_dfd: int | None = None
+            try:
+                slot_dfd, _sst = _open_or_create_subdir_at_dfd(
+                    claims_dfd, name, mode=0o700, expected_dev=state_st.st_dev, expected_mnt_id=state_mnt,
+                    label=f"claims/{name}", create=False,
+                )
+                shape = _classify_claim_slot_contents(slot_dfd, sorted(os.listdir(slot_dfd)), propagate_io_errors=True)
+                if shape in ("empty", "preclaim"):
+                    continue
+                if shape != "claimed":
+                    unreadable.append(f"claim slot {name!r} has incomplete or unexpected contents")
+                    continue
+                meta = _load_claim_slot_meta(slot_dfd, name)
+                # The ACTUAL `entry` leaf (no-follow), never only `meta["expected_kind"]`: recovery renames whatever sits
+                # there back into the home, so a pin must bound the real object (a symlink under `expected_kind: reg`).
+                entry_st = os.lstat("entry", dir_fd=slot_dfd)
+            except (V11Stage4Error, OSError, RecursionError) as exc:
+                unreadable.append(f"claim slot {name!r} is unreadable: {exc}")
+                continue
+            finally:
+                if slot_dfd is not None:
+                    os.close(slot_dfd)
+            if stat.S_ISREG(entry_st.st_mode):
+                entry_kind = "file"
+            elif stat.S_ISLNK(entry_st.st_mode):
+                entry_kind = "symlink"
+            else:
+                unreadable.append(f"claim slot {name!r} entry is neither a regular file nor a symlink")
+                continue
+            # Stage 4 serializes `"owner": null` for 6-column legacy ledger rows and ownerless tombstones: null == "".
+            raw_owner = meta.get("owner")
+            owner = "" if raw_owner is None else raw_owner
+            if not isinstance(owner, str):
+                unreadable.append(f"claim slot {name!r} has a non-string owner")
+                continue
+            claims.append(
+                PendingClaim(
+                    slot=name,
+                    dest_path=meta["dest_path"],
+                    owner=owner,
+                    domain=meta["domain"],
+                    expected_kind=meta["expected_kind"],
+                    removal_intent=meta["removal_intent"],
+                    entry_kind=entry_kind,
+                )
+            )
+    finally:
+        if claims_dfd is not None:
+            os.close(claims_dfd)
+        os.close(state_dfd)
+    return claims, unreadable
 
 
 def _preflight_unsafe_parents(state_dir: Path, goal_doc: Mapping[str, Any], ledger_rows: Sequence[ManagedLinkRow]) -> None:
@@ -5269,6 +5381,11 @@ _DOCTOR_INTEGRITY_CODES: frozenset[str] = frozenset(
         "parent_symlink_escape",
         "pending_actuation_unreconciled",
         "pending_claim_recovery_required",
+        # E1/E9 (U2a): the active generation is outside the device-pinned pilot allowlist, or the signed release changed the
+        # `device-trust` domain. An owner could still ACCEPT such a change under per-change consent, so an owner decision
+        # alone cannot be presented as the resolution: it is an integrity halt (the pin and the on-device generation
+        # disagree) that only a re-scoped pin or a fresh in-scope signed release plus owner acceptance can clear.
+        "pilot_allowlist_violation",
         "privileged_tombstone_refused",
         "rollback_anchor_same_domain",
         "rollback_anchor_unavailable",

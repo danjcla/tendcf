@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -26,6 +27,7 @@ import grp
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -45,6 +47,21 @@ import v11_canary_pack as v11pack
 import wave4a_capsule_pack as w4a
 from test_state1_vm import Base, FakeWorld
 
+
+def _load_contract():
+    """The REAL `tools/v11_contract.py`: the simulator enforces the production allowlist schema and goal evaluation."""
+    name = "_wave4a_sim_v11_contract"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, REPO / "tools" / "v11_contract.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+VC = _load_contract()
+
 OLD_HOME = "/Users/admin"
 STAGE_DIR = "/var/tmp/tendcf-v11-stage.w4axyz"
 LEDGER_HEADER = "# tendcf-managed-links-v1\n"
@@ -61,7 +78,7 @@ def _make_fake_pack(tmpdir: Path) -> w4a.Wave4aCapsulePack:
     workdir = tmpdir / "host-wave4a-pack"
     workdir.mkdir(mode=0o700)
     specs: dict[str, v11pack.ReleasePackSpec] = {}
-    for name in ("rel1", "rel2", "rel3", w4a.TAMPERED_RELEASE_NAME):
+    for name in ("rel1", "rel2", "rel3", w4a.TAMPERED_RELEASE_NAME, w4a.INCOMPLETE_RELEASE_NAME):
         rel_dir = workdir / name
         rel_dir.mkdir(mode=0o700)
         body = f'{{"signed":{{"release":"{name}"}}}}'.encode()
@@ -100,6 +117,7 @@ def _make_fake_pack(tmpdir: Path) -> w4a.Wave4aCapsulePack:
         has_tampered_release=True,
         stage_tar_gz=stage_tar_gz,
         _sign_fn=_fake_sign,
+        has_incomplete_release=True,
     )
 
 
@@ -107,9 +125,9 @@ def _make_fake_pack(tmpdir: Path) -> w4a.Wave4aCapsulePack:
 
 
 class _Refused(Exception):
-    def __init__(self, code: str, halt: str | None = None, rc: int = 1):
+    def __init__(self, code: str, halt: str | None = None, rc: int = 1, details: dict | None = None):
         super().__init__(code)
-        self.code, self.halt, self.rc = code, halt, rc
+        self.code, self.halt, self.rc, self.details = code, halt, rc, details
 
 
 class _SimValidator:
@@ -133,6 +151,11 @@ class _SimValidator:
                 hook=w4a.HOOK_V2_BYTES, policy="overwrite",
             ),
             "rel3": dict(version=3, tree=None, helper=None, skill=None, hook=None, policy="overwrite"),
+            # the oversize-helper release: its complete briefing cannot be displayed (N6/E10)
+            w4a.INCOMPLETE_RELEASE_NAME: dict(
+                version=4, tree=pack.rel1_tree_sha256, helper=w4a.HELPER_OVERSIZE_BYTES, skill=w4a.SKILL_V1_BYTES,
+                hook=w4a.HOOK_V1_BYTES, policy="refuse", incomplete=True,
+            ),
         }
 
     # ---- plumbing
@@ -187,6 +210,27 @@ class _SimValidator:
             rows.append(cols)
         return rows
 
+    def _pinned(self, st: Path) -> bool:
+        """The production gates run on a PINNED device only (W1 installs the allowlist on the live capsule state)."""
+        cfg = json.loads((st / "device-config.json").read_text())
+        return bool(cfg.get("pilot_allowlist")) and not self.w.pilot_not_enforced
+
+    @staticmethod
+    def _ledger_unreadable_violation() -> dict:
+        return {"code": "ledger_unreadable", "where": "managed-links.tsv", "detail": "V11Stage4Error: ledger_corrupt"}
+
+    def _ledger_for_apply(self, st: Path) -> None:
+        """Production order: a pinned device refuses an unreadable ledger as a typed `pilot_allowlist_violation` (nested
+        `ledger_unreadable`) BEFORE Stage 4 can raise `ledger_corrupt`; an unpinned device keeps `ledger_corrupt`."""
+        try:
+            self._ledger_rows(st)
+        except _Refused:
+            if not self._pinned(st):
+                raise
+            raise _Refused(
+                "pilot_allowlist_violation", "integrity", details={"pilot_allowlist_violations": [self._ledger_unreadable_violation()]}
+            ) from None
+
     def _integrity(self, st: Path) -> None:
         blobs = st / "blobs"
         if blobs.is_dir():
@@ -202,6 +246,8 @@ class _SimValidator:
             err = {"status": "refused", "code": e.code}
             if e.halt:
                 err["halt_status"] = e.halt
+            if e.details:
+                err["details"] = e.details
             return drv.Result(e.rc, "", json.dumps(err))
         if isinstance(out, drv.Result):
             return out
@@ -234,13 +280,28 @@ class _SimValidator:
         st = self._state(args)
         if st.exists():
             raise _Refused("state_dir_exists")
+        # E1/E9: the allowlist file is parsed with the PRODUCTION strict parser BEFORE any write (an E9 prefix, a root owner,
+        # an excluded kind/domain... is a usage refusal and leaves nothing behind).
+        pilot_doc = None
+        pilot_path = self._opt(args, "--pilot-allowlist")
+        if pilot_path is not None and not self.w.pilot_pin_dropped:
+            try:
+                pa = VC.PilotAllowlist.from_json_bytes(self.w.stage_files[pilot_path])
+            except (ValueError, KeyError):
+                raise _Refused("usage_error", rc=2) from None
+            if pa.host_id != self._opt(args, "--host-id"):
+                raise _Refused("usage_error", rc=2)
+            pilot_doc = pa.to_dict()
         st.mkdir(parents=True, mode=0o700)
         cfg = {
             "require_briefing_sha256": "--require-briefing-sha256" in args,
             "disallow_standing_grants": "--disallow-standing-grants" in args,
+            "require_complete_display": "--require-complete-display" in args and not self.w.complete_display_pin_dropped,
             "max_schema_version": int(self._opt(args, "--max-schema-version")),
             "expected_supervisor": self._opt(args, "--expected-supervisor"),
         }
+        if pilot_doc is not None:
+            cfg["pilot_allowlist"] = pilot_doc
         (st / "device-config.json").write_text(json.dumps(cfg))
         for sub in ("gen", "rejects", "roots", "staging"):
             (st / sub).mkdir()
@@ -249,6 +310,52 @@ class _SimValidator:
         anchor = self._opt(args, "--rollback-anchor")
         self._write(Path(anchor), b"0", 0o600)
         return {"status": "initialized", **cfg}
+
+    def _release_goal(self, name: str) -> dict:
+        """The goal the signed release `name` declares for the capsule domain (destinations and kinds only)."""
+        home = w4a.CAPSULE_HOME
+        who = w4a.CAPSULE_USER
+        cap = w4a.cap
+
+        def present(**extra) -> dict:
+            return dict({"state": "present", "bundle": w4a.BUNDLE_ID, "owner": who, "group": "staff"}, **extra)
+
+        files: dict = {}
+        symlinks: dict = {}
+        entries: dict = {"file": files, "symlink": symlinks, "link-writer": {f"{home}/{cap.PASEO_PREFIX_REL}": {"state": "present", "writer": "paseo"}}}
+        if name == "rel3":
+            files[f"{home}/{cap.HELPER_REL}"] = {"state": "absent"}
+            for rel in (cap.SKILL_LINK_REL, cap.HOOK_LINK_REL):
+                symlinks[f"{home}/{rel}"] = {"state": "absent"}
+        else:
+            entries["artifact-tree"] = {w4a.TREE_ID: {"state": "present"}}
+            files[f"{home}/{cap.HELPER_REL}"] = present(mode="0755")
+            symlinks[f"{home}/{cap.SKILL_LINK_REL}"] = present(target={"tree": w4a.TREE_ID, "relpath": w4a.SKILL_RELPATH})
+            symlinks[f"{home}/{cap.HOOK_LINK_REL}"] = present(target={"tree": w4a.TREE_ID, "relpath": w4a.HOOK_RELPATH})
+        for rel in (cap.LEGACY_SKILL_LINK_REL, cap.LEGACY_HOOK_LINK_REL):
+            symlinks[f"{home}/{rel}"] = {"state": "absent"}
+        return {
+            "schema_version": 11,
+            "host": self.pack.host_key,
+            "domains": {
+                "device-trust": {"coverage": "comprehensive", "entries": {}},
+                w4a.DOMAIN_ID: {"coverage": "comprehensive", "entries": {k: v for k, v in entries.items() if v}},
+            },
+        }
+
+    def _device_gates(self, st: Path, name: str) -> None:
+        """Fail closed BEFORE any write: the E1/E9 allowlist (production evaluator) and the N6/E10 complete-display pin."""
+        cfg = json.loads((st / "device-config.json").read_text())
+        if cfg.get("pilot_allowlist") and not self.w.pilot_not_enforced:
+            pa = VC.PilotAllowlist.from_doc(cfg["pilot_allowlist"])
+            found = VC.validate_goal_against_pilot_allowlist(
+                self._release_goal(name), pa, host_id=self.pack.host_id, host_key=self.pack.host_key,
+                pw_dir_resolver=lambda user: w4a.CAPSULE_HOME if user == w4a.CAPSULE_USER else None,
+            )
+            if found:
+                raise _Refused("pilot_allowlist_violation")
+        if cfg.get("require_complete_display") and self.rel[name].get("incomplete") and not self.w.complete_display_not_enforced:
+            raise _Refused("display_incomplete")
 
     def _dry_run(self, args: list[str]) -> dict:
         st = self._state(args)
@@ -264,6 +371,7 @@ class _SimValidator:
         name = Path(self._opt(args, "--release-dir")).name
         if name == w4a.TAMPERED_RELEASE_NAME:
             raise _Refused("blob_digest_mismatch")
+        self._device_gates(st, name)
         if self._load(st).get("pending"):
             raise _Refused("pending_actuation_unreconciled", "integrity")
         d = self._load(st)
@@ -305,6 +413,7 @@ class _SimValidator:
         if self._load(st).get("pending"):
             raise _Refused("pending_actuation_unreconciled", "integrity")
         rec = json.loads(self.w.stage_files[self._opt(args, "--record")])
+        self._device_gates(st, Path(self._opt(args, "--release-dir")).name)
         d = self._check_record(st, rec)
         prop = d["proposals"][rec["nonce"]]
         d["last_seq"] = int(rec["approval_seq"])
@@ -372,7 +481,7 @@ class _SimValidator:
         st = self._state(args)
         if self._load(st).get("pending"):
             raise _Refused("pending_actuation_unreconciled", "integrity")
-        self._ledger_rows(st)
+        self._ledger_for_apply(st)
         self._integrity(st)
         version = self._hwm(st)
         name = f"rel{version}"
@@ -431,7 +540,20 @@ class _SimValidator:
         now = self._opt(args, "--now")
         if now is not None and env.get("TENDCF_ALLOW_TEST_CLOCK") != "1" and not self.w.now_ignores_optin:
             raise _Refused("usage_error", rc=2)
-        self._ledger_rows(st)
+        try:
+            self._ledger_rows(st)
+        except _Refused:
+            if not self._pinned(st):
+                raise
+            # a pinned doctor keeps the typed pilot finding AND an explicit stage-error / skipped-checks marker (never one alone)
+            kept = [
+                {"kind": "pilot_allowlist_violation", "code": "pilot_allowlist_violation",
+                 "pilot_allowlist_violations": [self._ledger_unreadable_violation()]},
+                {"kind": "doctor_stage_error", "code": "integrity_error", "detail": "dependent checks were SKIPPED"},
+            ]
+            return drv.Result(
+                1, json.dumps({"status": "findings", "finding_count": len(kept), "findings": kept, "halt_status": "integrity"})
+            )
         self._integrity(st)
         findings: list[dict] = []
         halt: str | None = None
@@ -526,6 +648,10 @@ class Wave4aFakeWorld(FakeWorld):
         self.tombstone_leaves_legacy = False
         self.n2_not_enforced = False
         self.e4_not_enforced = False
+        self.complete_display_not_enforced = False
+        self.pilot_not_enforced = False
+        self.complete_display_pin_dropped = False
+        self.pilot_pin_dropped = False
         self.interrupt_commits_hwm = False
         self.stage_rm_fail = False
         self.post_reboot_drift = False
@@ -726,7 +852,7 @@ class Wave4aCapsuleCanaryTests(_SandboxMixin, Base):
         self.assertFalse(any(n.endswith(".pem") or "/keys/" in n for n in names))
         for tool in v11pack.V11_DEVICE_TOOLS:
             self.assertIn(f"tools/{tool}", names)
-        for rel in ("rel1", "rel2", "rel3", w4a.TAMPERED_RELEASE_NAME):
+        for rel in ("rel1", "rel2", "rel3", w4a.TAMPERED_RELEASE_NAME, w4a.INCOMPLETE_RELEASE_NAME):
             self.assertIn(f"releases/{rel}/targets.json", names)
         # the 5 fault fixtures and the expiry probe all exercised: every halt_status value of the enum except
         # the two a clean capsule cannot reach on its own is asserted by the steps themselves
@@ -869,6 +995,90 @@ class Wave4aCapsuleCanaryTests(_SandboxMixin, Base):
         self.assertEqual(rc, 1)
         self._assert_fails_at(summary, "w1", "E4 enroll-nonce")
 
+    def test_complete_display_not_enforced_fails_w1(self):
+        rc, summary, *_ = self._run(lambda w: setattr(w, "complete_display_not_enforced", True))
+        self.assertEqual(rc, 1)
+        self._assert_fails_at(summary, "w1", "N6 incomplete display propose")
+
+    def test_pilot_allowlist_not_enforced_fails_w1(self):
+        rc, summary, *_ = self._run(lambda w: setattr(w, "pilot_not_enforced", True))
+        self.assertEqual(rc, 1)
+        self._assert_fails_at(summary, "w1", "E1/E9 omitted destination")
+
+    def test_missing_complete_display_pin_or_allowlist_fails_w1(self):
+        for knob in ("complete_display_pin_dropped", "pilot_pin_dropped"):
+            with self.subTest(knob=knob):
+                rc, summary, *_ = self._run(lambda w, k=knob: setattr(w, k, True))
+                self.assertEqual(rc, 1)
+                self._assert_fails_at(summary, "w1", "live init did not pin N2/E4/N6/E1+E9")
+
+    def test_w1_pins_three_flags_plus_the_allowlist_file_and_runs_all_three_display_negatives(self):
+        rc, summary, world, pack = self._run()
+        self.assertEqual(rc, 0, json.dumps(summary, indent=2))
+        steps = self.steps(summary)
+        # Real U2a pins all FOUR boolean flags (N1+E4+N2+N6) plus the allowlist; this single-volume VM pins THREE (N2+E4+N6, N1
+        # omitted because it runs with TENDCF_ALLOW_SIMULATED_ANCHOR=1) plus `--pilot-allowlist`.
+        self.assertIn("N2+E4+N6 plus the E1/E9 allowlist (3 boolean pins", steps["w1"]["evidence"])
+        inits = [c for c in world.validator_calls if c[1] == "init" and w4a.CAPSULE_STATE_DIR in c]
+        self.assertEqual(len(inits), 1)
+        live = inits[0]
+        for flag in ("--require-briefing-sha256", "--disallow-standing-grants", "--require-complete-display", "--pilot-allowlist"):
+            self.assertIn(flag, live)
+        self.assertNotIn("--disallow-simulated-anchor", live)  # N1 is deliberately omitted on the single-volume VM
+        allow_path = live[live.index("--pilot-allowlist") + 1]
+        self.assertTrue(allow_path.endswith("/wave4a_allowlist.json"), allow_path)
+        self.assertEqual(
+            VC.PilotAllowlist.from_json_bytes(world.stage_files[allow_path]).to_dict(), w4a.capsule_pilot_allowlist_doc()
+        )
+        # the three distinct display-gate negatives, in order, each a signed record against the PINNED live device
+        recs = {
+            name: json.loads(world.stage_files[f"{STAGE_DIR}/{name}.json"])
+            for name in ("rec-n2-missing", "rec-n2-wrong", "rec-n6-incomplete")
+        }
+        self.assertNotIn("briefing_sha256", recs["rec-n2-missing"])
+        self.assertEqual(recs["rec-n2-wrong"]["briefing_sha256"], "sha256:" + "0" * 64)
+        digest = recs["rec-n6-incomplete"]["briefing_sha256"]
+        self.assertRegex(digest, r"^sha256:[0-9a-f]{64}$")
+        self.assertNotEqual(digest, recs["rec-n2-wrong"]["briefing_sha256"])
+        accepts = [c for c in world.validator_calls if c[1] == "accept"]
+        order = [Path(c[c.index("--record") + 1]).name for c in accepts[:3]]
+        self.assertEqual(order, ["rec-n2-missing.json", "rec-n2-wrong.json", "rec-n6-incomplete.json"])
+        self.assertTrue(accepts[2][accepts[2].index("--release-dir") + 1].endswith(w4a.INCOMPLETE_RELEASE_NAME))
+        # the four pilot negatives and the three E9 allowlists ran on isolated scratch state, never on the live capsule
+        scratch_proposes = [c for c in world.validator_calls if c[1] == "propose" and w4a.CAPSULE_SCRATCH_STATE_DIR in c]
+        self.assertGreaterEqual(len(scratch_proposes), 5)  # 1 incomplete-display fixture + 4 pilot negatives
+        self.assertFalse(any(w4a.CAPSULE_STATE_DIR in c and "pilot_allowlist_violation" in c for c in world.validator_calls))
+
+    def test_capsule_allowlist_covers_every_release_goal_and_each_negative_allowlist_refuses_its_release(self):
+        pack = _make_fake_pack(Path(tempfile.mkdtemp(dir=self.tmp if hasattr(self, "tmp") else None)))
+        self.addCleanup(shutil.rmtree, pack.workdir.parent, True)
+        sim = _SimValidator(Wave4aFakeWorld(pack), pack)
+        resolver = lambda user: w4a.CAPSULE_HOME if user == w4a.CAPSULE_USER else None  # noqa: E731
+
+        def found(doc, release):
+            return [
+                v.code
+                for v in VC.validate_goal_against_pilot_allowlist(
+                    sim._release_goal(release), VC.PilotAllowlist.from_doc(doc),
+                    host_id=pack.host_id, host_key=pack.host_key, pw_dir_resolver=resolver,
+                )
+            ]
+
+        good = w4a.capsule_pilot_allowlist_doc()
+        for release in ("rel1", "rel2", "rel3", w4a.INCOMPLETE_RELEASE_NAME):
+            self.assertEqual(found(good, release), [], release)
+        self.assertIn("dest_not_allowlisted", found(w4a.capsule_pilot_allowlist_doc(drop_prefix=w4a.cap.HOOK_LINK_REL), "rel1"))
+        self.assertIn("kind_not_allowed", found(w4a.capsule_pilot_allowlist_doc(drop_kind="symlink"), "rel1"))
+        self.assertIn("owner_mismatch", found(w4a.capsule_pilot_allowlist_doc(owner="pilotother"), "rel1"))
+        self.assertIn("dest_not_allowlisted", found(w4a.capsule_pilot_allowlist_doc(drop_prefix=w4a.cap.HELPER_REL), "rel3"))
+        self.assertIn("link_writer_escape", found(w4a.capsule_pilot_allowlist_doc(drop_prefix=w4a.cap.PASEO_PREFIX_REL), "rel1"))
+        # the E9 allowlists the guest probe feeds to `init` are refused by the production parser
+        for prefix in (".ssh", ".claude", ".SSH/authorized_keys"):
+            bad = w4a.capsule_pilot_allowlist_doc()
+            bad["allowed_dest_prefixes"] = sorted([*bad["allowed_dest_prefixes"], prefix])
+            with self.assertRaises(ValueError):
+                VC.PilotAllowlist.from_doc(bad)
+
     def test_hardlinked_staging_nlink_not_one_fails_w2(self):
         rc, summary, *_ = self._run(lambda w: setattr(w, "hardlink_helper", True))
         self.assertEqual(rc, 1)
@@ -994,6 +1204,120 @@ class Wave4aGuestProgramTests(unittest.TestCase):
             self.assertEqual(doc[str(Path(td) / "l")], {"kind": "link", "target": "/nonexistent"})
             self.assertIsNone(doc[str(Path(td) / "none")])
             self.assertEqual(doc[td]["kind"], "dir")
+
+    def test_tree_snapshot_is_recursive_no_follow_and_sees_nested_and_added_files(self):
+        """The scratch zero-write proof must catch a rewritten nested file under `staging`/`quarantine` and an UNLISTED file
+        anywhere under the scratch root (a shallow dir-mode check cannot), and must never follow links out of the tree."""
+        with tempfile.TemporaryDirectory() as td:
+            outside = Path(td) / "outside"
+            outside.mkdir()
+            (outside / "secret.txt").write_bytes(b"not part of the scratch tree")
+            scratch = Path(td) / "scratch"
+            (scratch / "staging" / "slot").mkdir(parents=True)
+            (scratch / "quarantine" / "q1").mkdir(parents=True)
+            nested = scratch / "staging" / "slot" / "unpack.bin"
+            nested.write_bytes(b"one")
+            quarantined = scratch / "quarantine" / "q1" / "goal.json"
+            quarantined.write_bytes(b"{}")
+            os.symlink(outside, scratch / "escape")
+            anchor = Path(td) / "anchor.json"
+            anchor.write_bytes(b"{}")
+
+            def snap():
+                r = self._py(drv.WAVE4A_TREE_SNAPSHOT_PY, str(scratch), str(anchor))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return json.loads(r.stdout)
+
+            base = snap()
+            self.assertEqual(base[str(nested)]["kind"], "file")
+            self.assertEqual((base[str(nested)]["size"], base[str(nested)]["sha256"]), (3, _sha(b"one")))
+            self.assertEqual(base[str(scratch / "staging" / "slot")]["kind"], "dir")
+            link0 = base[str(scratch / "escape")]
+            self.assertEqual((link0["kind"], link0["target"]), ("link", str(outside)))
+            # every entry (links and special files included) carries its file type, mode and NUMERIC uid/gid
+            lst = os.lstat(scratch / "escape")
+            self.assertEqual(
+                (link0["ftype"], link0["mode"], link0["uid"], link0["gid"]),
+                (format(stat.S_IFMT(lst.st_mode), "o"), format(stat.S_IMODE(lst.st_mode), "o"), lst.st_uid, lst.st_gid),
+            )
+            for meta_key in ("ftype", "mode", "uid", "gid", "owner", "group"):
+                for path, entry in base.items():
+                    self.assertIn(meta_key, entry, f"{path}: manifest entry lacks {meta_key}")
+            self.assertFalse([k for k in base if k.startswith(f"{scratch}/escape/")], "a link was followed out of the tree")
+            self.assertEqual(snap(), base, "the manifest is deterministic for an unchanged tree")
+
+            for label, mutate, undo in (
+                ("rewritten nested staging file", lambda: nested.write_bytes(b"two"), lambda: nested.write_bytes(b"one")),
+                ("rewritten nested quarantine file", lambda: quarantined.write_bytes(b'{"x":1}'), lambda: quarantined.write_bytes(b"{}")),
+                ("mode change", lambda: os.chmod(nested, 0o600), lambda: os.chmod(nested, 0o644)),
+                ("unlisted file under the scratch root", lambda: (scratch / "approval-1.json").write_bytes(b"x"), lambda: (scratch / "approval-1.json").unlink()),
+                ("new nested directory", lambda: (scratch / "rejects").mkdir(), lambda: (scratch / "rejects").rmdir()),
+                ("retargeted link", lambda: (os.unlink(scratch / "escape"), os.symlink(scratch, scratch / "escape")), lambda: (os.unlink(scratch / "escape"), os.symlink(outside, scratch / "escape"))),
+                ("changed anchor", lambda: anchor.write_bytes(b'{"a":1}'), lambda: anchor.write_bytes(b"{}")),
+                ("new special file (fifo)", lambda: os.mkfifo(scratch / "pipe"), lambda: (scratch / "pipe").unlink()),
+            ):
+                nested.chmod(0o644)  # a known baseline for the mode case (the snapshot above captured the default 0o644)
+                before = snap()
+                mutate()
+                after = snap()
+                self.assertNotEqual(before, after, f"{label}: the manifest did not change")
+                with self.assertRaises(drv.StepFail, msg=label):
+                    drv.wave4a_assert_same(before, after, label=label)
+                undo()
+                self.assertEqual(snap(), before, f"{label}: undo should restore the manifest")
+
+    def test_tree_snapshot_records_symlink_and_special_file_metadata(self):
+        """A symlink's or special file's own ownership, mode and type are evidence too (not just a regular file's)."""
+        with tempfile.TemporaryDirectory() as td:
+            scratch = Path(td) / "scratch"
+            scratch.mkdir()
+            link = scratch / "link"
+            os.symlink("target", link)
+            fifo = scratch / "pipe"
+            os.mkfifo(fifo, 0o600)
+
+            def snap():
+                r = self._py(drv.WAVE4A_TREE_SNAPSHOT_PY, str(scratch))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return json.loads(r.stdout)
+
+            base = snap()
+            me = os.geteuid()
+            # a setgid temp dir (BSD/macOS semantics, or a setgid parent) gives new entries the PARENT's group, not the egid:
+            # the expected group is whatever the link really got
+            orig_gid = os.lstat(link).st_gid
+            self.assertEqual((base[str(link)]["uid"], base[str(link)]["gid"]), (me, orig_gid))
+            self.assertEqual(base[str(link)]["ftype"], format(stat.S_IFLNK, "o"))
+            self.assertEqual((base[str(fifo)]["kind"], base[str(fifo)]["ftype"]), ("other", format(stat.S_IFIFO, "o")))
+            self.assertEqual(base[str(fifo)]["mode"], "600")
+            # a special file's mode change alters the manifest and fails the zero-write comparison
+            os.chmod(fifo, 0o640)
+            moved = snap()
+            self.assertNotEqual(moved, base)
+            with self.assertRaises(drv.StepFail):
+                drv.wave4a_assert_same(base, moved, label="fifo mode")
+            os.chmod(fifo, 0o600)
+            self.assertEqual(snap(), base)
+            # a retyped entry (fifo -> regular file with the same name and mode) alters it too
+            fifo.unlink()
+            fifo.write_bytes(b"")
+            os.chmod(fifo, 0o600)
+            self.assertNotEqual(snap(), base)
+            fifo.unlink()
+            os.mkfifo(fifo, 0o600)
+            self.assertEqual(snap(), base)
+            # a symlink's OWN ownership: only checkable where the user can hand a link to another group of theirs
+            permitted = {os.getegid(), *os.getgroups()}
+            others = [g for g in permitted if g != orig_gid]
+            if others and orig_gid in permitted:  # restoring the original group must itself be permitted
+                os.lchown(link, -1, others[0])
+                changed = snap()
+                self.assertEqual(changed[str(link)]["gid"], others[0])
+                self.assertNotEqual(changed, base, "a link whose ownership alone changed left the manifest identical")
+                with self.assertRaises(drv.StepFail):
+                    drv.wave4a_assert_same(base, changed, label="link ownership")
+                os.lchown(link, -1, orig_gid)  # restoring the ORIGINAL group (permitted: it is one of the user's own)
+                self.assertEqual(snap(), base)
 
     def test_flip_is_self_inverse_and_preserves_mode(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1336,8 +1660,9 @@ class Wave4aRealBuildTests(unittest.TestCase):
             pack.cleanup()
 
     def test_signing_goes_through_production_job_b_prime_and_job_b(self):
-        self.assertEqual(len(self.job_b_calls), 3)
-        self.assertGreaterEqual(len(self.job_b_prime_calls), 3)
+        # rel1-rel3 plus the N6/E10 `rel4-incomplete` negative fixture, which chains after rel3
+        self.assertEqual(len(self.job_b_calls), 4)
+        self.assertGreaterEqual(len(self.job_b_prime_calls), 4)
         for n, call in enumerate(self.job_b_calls, start=1):
             self.assertFalse(call.get("break_glass", False), "canary releases must not be break-glass")
             self.assertIsNotNone(call["approval_path"])
@@ -1346,8 +1671,9 @@ class Wave4aRealBuildTests(unittest.TestCase):
             if n > 1:
                 self.assertIsNotNone(call["previous_hwm"])
         with tarfile.open(fileobj=io.BytesIO(self.pack.stage_tar_gz), mode="r:gz") as tf:
-            for n in (1, 2, 3):
-                doc = json.loads(tf.extractfile(f"releases/rel{n}/targets.json").read())
+            for n in (1, 2, 3, 4):
+                rel_name = w4a.INCOMPLETE_RELEASE_NAME if n == 4 else f"rel{n}"
+                doc = json.loads(tf.extractfile(f"releases/{rel_name}/targets.json").read())
                 custom = json.dumps(doc)
                 self.assertIn(f"canary-wave4a-bp-rel{n}", custom)
                 self.assertIn(f"canary-wave4a-rel{n}", custom)
