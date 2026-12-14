@@ -9779,6 +9779,19 @@ def _compute_v11_tombstone_context_for_vc(
             prior_tombstone_context=prior_tombstone_ctx,
             goal_sha256=vc.goal_sha,
             prior_goal_sha256=prior_goal_sha,
+            display_receipt_sha256=(
+                _display_receipt_sha256(
+                    host_id=vc.cfg.host_id,
+                    release_version=vc.rel_ver,
+                    targets_sha256=vc.tgt_sha,
+                    goal_sha256=vc.goal_sha,
+                    policy_tar_sha256=vc.policy_sha,
+                    projection_sha256=vc.proj_sha,
+                    display_complete_briefing_sha256=vc.display_complete_briefing_sha256,
+                )
+                if vc.cfg.require_complete_display and vc.display_complete_briefing_sha256 is not None
+                else None
+            ),
             pw_dir_resolver=_default_pw_dir_resolver,
             extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
         )
@@ -10468,7 +10481,10 @@ def _verify_release_under_lock(
                 goal_pre,
                 verified.targets,
                 goal_raw=goal_bytes,
-                write_quarantine=write_quarantine,
+                # N6/E10 (#204): the LOCKED config decides (never only the caller's pre-lock snapshot): a device that is pinned
+                # under the lock never gets a quarantine write from verification, because its callers persist the copy only
+                # after the display-completeness gates pass (`_materialize_v11_quarantine`).
+                write_quarantine=write_quarantine and not cfg.require_complete_display,
             )
         except Exception as exc:
             raise _map_v11_stage4_error(exc) from exc
@@ -10981,17 +10997,44 @@ def _commit_verified_generation_locked(
                     mode=0o600,
                     label=v11s4_tc.TOMBSTONE_CONTEXT_FILENAME,
                 )
-            display_evidence = vc.display_complete_briefing_sha256
-            if (
-                display_evidence is None
-                and vc.cfg.require_complete_display
-                and vc.prior_meta is not None
-                and vc.prior_meta.display_complete_briefing_sha256 is not None
-                and hmac.compare_digest(vc.prior_meta.goal_sha256, vc.goal_sha)
-                and hmac.compare_digest(vc.prior_meta.policy_tar_sha256, vc.policy_sha)
+            # N6/E10 (#204): persist exactly the evidence the caller verified and bound into the tombstone context below. A
+            # metadata-only refresh obtains it through `_carry_forward_display_evidence` (authenticated against the anchor);
+            # nothing is ever inherited from `prior_meta` here.
+            display_evidence = (
+                vc.display_complete_briefing_sha256
+                if vc.cfg.require_complete_display and int(vc.goal_doc["schema_version"]) >= 11
+                else None
+            )
+            ctx_receipt_committed: Any = None
+            if tombstone_computed is not None:
+                try:
+                    ctx_receipt_committed = json.loads(tombstone_ctx_bytes).get("display_receipt_sha256")
+                except (ValueError, AttributeError):
+                    ctx_receipt_committed = None
+            expected_receipt = (
+                _display_receipt_sha256(
+                    host_id=vc.cfg.host_id,
+                    release_version=vc.rel_ver,
+                    targets_sha256=vc.tgt_sha,
+                    goal_sha256=vc.goal_sha,
+                    policy_tar_sha256=vc.policy_sha,
+                    projection_sha256=vc.proj_sha,
+                    display_complete_briefing_sha256=display_evidence,
+                )
+                if display_evidence is not None
+                else None
+            )
+            if int(vc.goal_doc["schema_version"]) >= 11 and (
+                (expected_receipt is None) != (ctx_receipt_committed is None)
+                or (
+                    expected_receipt is not None
+                    and not (isinstance(ctx_receipt_committed, str) and hmac.compare_digest(expected_receipt, ctx_receipt_committed))
+                )
             ):
-                # A metadata refresh of the identical goal+policy keeps the evidence of the transition that was displayed.
-                display_evidence = vc.prior_meta.display_complete_briefing_sha256
+                raise DeviceValidateError(
+                    "REFUSED: complete-display evidence is not bound to the tombstone context being committed",
+                    code="integrity_error",
+                )
             gen_meta = GenerationMeta(
                 host_id=vc.cfg.host_id,
                 host_key=vc.cfg.host_key,
@@ -11007,7 +11050,7 @@ def _commit_verified_generation_locked(
                 applied_at=_TUF.format_utc_timestamp(current_time),
                 custom=vc.verified.targets.custom,
                 v11_tombstone_context_sha256=tombstone_ctx_sha,
-                display_complete_briefing_sha256=display_evidence if vc.cfg.require_complete_display else None,
+                display_complete_briefing_sha256=display_evidence,
             )
             _atomic_write_file_at_dfd(
                 stage_dfd,
@@ -11351,14 +11394,19 @@ def _render_change_briefing_ex(
         # N6/E10 (#204): the v11 contract allows entries in a `not-yet-migrated` domain too, and they are part of what first
         # adoption installs. Inventory every populated domain (they count against the same initial-entry cap) while
         # `managed_domains` keeps its separate confirmation semantics. A not-yet-migrated domain without entries is skipped,
-        # so the briefing bytes of such goals are unchanged.
+        # so the briefing bytes of such goals are unchanged. The expansion applies only to v11+ goals and to pinned devices: an
+        # UNPINNED pre-v11 first adoption keeps its exact historical `initial_scope.domains`, summary lines and digest.
         inventory_domains = sorted(
             set(managed_domains)
-            | {
-                d
-                for d in not_migrated_domains
-                if isinstance(raw_domains.get(d), Mapping) and "entries" in raw_domains[d]
-            }
+            | (
+                {
+                    d
+                    for d in not_migrated_domains
+                    if isinstance(raw_domains.get(d), Mapping) and "entries" in raw_domains[d]
+                }
+                if goal_sv >= 11 or vc.cfg.require_complete_display
+                else set()
+            )
         )
         for dom_name in inventory_domains:
             dom_obj = raw_domains[dom_name]
@@ -11737,6 +11785,145 @@ def _validate_owner_adoptability_before_provision(
         )
 
 
+def _pinned_display_preflight_readonly(
+    abs_state: Path,
+    *,
+    kind: str,
+    release_source: Path | bytes,
+    is_bundle: bool,
+    revoked_versions: Sequence[int],
+    lock_timeout: float,
+    now: datetime.datetime | None,
+    is_readoption: bool = False,
+    record_bytes: bytes | None = None,
+    display_confirmed: bool = False,
+) -> None:
+    """N6/E10 (#204): refuse a display-incomplete release on a `require_complete_display` device BEFORE any durable write.
+
+    Runs ahead of every mutating step of `propose` / `accept` / `hold-confirm` / `hold-complete`: the exclusive state lock
+    (which creates and `fchmod`s `<state_dir>/lock`), the `staging/` directory and its abandoned-staging cleanup, the output
+    locks next to `projection_out` / `policy_symlink`, the mutating approval store and parity check, and the quarantine copy.
+    It verifies the release with the same read-only machinery as `preview` / `hold-show` (a shared lock when one can be
+    taken, none when the lock file does not exist yet) and applies the SAME verdict the locked path later applies, so a
+    refusal here is a refusal the locked path would also have made. It only ever raises `display_incomplete`: any other
+    condition (a busy lock, a missing/odd lock file, an expired release, ...) means "no decision here", and the mutating path
+    re-verifies everything under its own locks and reports its own error, so this layer can never weaken a gate.
+    """
+    cfg0 = _load_device_config_if_present(abs_state)
+    if cfg0 is None or not cfg0.require_complete_display:
+        return
+    try:
+        with contextlib.ExitStack() as stack:
+            try:
+                locked = stack.enter_context(_acquire_state_lock_readonly(abs_state))
+            except DeviceValidateError:
+                locked = True  # no usable lock file to share: verify read-only without one (a decision is never taken on it alone)
+            if not locked:
+                return
+            release_dir_cm = _staged_release_dir(
+                abs_state,
+                release_source=release_source,
+                is_bundle=is_bundle,
+                read_only=True,
+                preview_only=True,
+                lock_timeout=lock_timeout,
+            )
+            cfg_pre, release_dir, _exclude = stack.enter_context(release_dir_cm)
+            vc = _verify_release_under_lock(
+                abs_state,
+                cfg_pre=cfg_pre,
+                release_dir=release_dir,
+                revoked_versions=revoked_versions,
+                current_time=now or datetime.datetime.now(datetime.timezone.utc),
+                enforce_push_only_consent=False,
+                write_quarantine=False,
+            )
+            if not vc.cfg.require_complete_display:
+                return
+            baseline = vc.prior_goal_doc
+            completeness: Any = None
+            what = ""
+            if kind == "propose":
+                if (
+                    vc.prior_meta is not None
+                    and not vc.current_damaged
+                    and hmac.compare_digest(vc.goal_sha, vc.prior_meta.goal_sha256)
+                    and hmac.compare_digest(vc.policy_sha, vc.prior_meta.policy_tar_sha256)
+                    and hmac.compare_digest(vc.proj_sha, vc.prior_meta.projection_sha256)
+                ):
+                    return  # identical content: the locked path reports `already_applied` / `metadata_refresh_only`
+                diff, cc = _propose_diff_and_ceremony_class(abs_state, vc, baseline_goal=baseline, is_readoption=is_readoption)
+                _d, _s, completeness = _render_change_briefing_ex(
+                    vc,
+                    baseline_goal=baseline,
+                    diff=diff,
+                    ceremony_class=cc,
+                    is_readoption=is_readoption,
+                    updates_recovery_owners=_will_update_pinned_owners(vc, is_readoption=is_readoption, is_per_change=True),
+                )
+                what = "propose / preview of this release"
+            elif kind == "accept":
+                if record_bytes is None:
+                    return
+                shape = _AE.validate_approval_record_shape(_AE.parse_strict_json(record_bytes))
+                if shape["record_kind"] == "per-change":
+                    if shape["verdict"] != "accept":
+                        return  # rejecting is always allowed and activates nothing
+                    diff, cc = _propose_diff_and_ceremony_class(
+                        abs_state, vc, baseline_goal=baseline, is_readoption=is_readoption
+                    )
+                    _d, _s, completeness = _render_change_briefing_ex(
+                        vc,
+                        baseline_goal=baseline,
+                        diff=diff,
+                        ceremony_class=cc,
+                        is_readoption=is_readoption,
+                        updates_recovery_owners=_will_update_pinned_owners(
+                            vc, is_readoption=is_readoption, is_per_change=True
+                        ),
+                    )
+                    what = "accept of this release"
+                elif shape["record_kind"] == "standing-application":
+                    if baseline is None:
+                        return
+                    diff = _AE.compute_authoritative_diff(baseline, vc.goal_doc, vc.cfg.host_key)
+                    cc, _classes = _AE.analyze_diff_classes(
+                        diff,
+                        baseline_goal=baseline,
+                        proposed_goal=vc.goal_doc,
+                        pw_dir_resolver=_default_pw_dir_resolver,
+                        extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
+                    )
+                    _d, _s, completeness = _render_change_briefing_ex(
+                        vc, baseline_goal=baseline, diff=diff, ceremony_class=cc
+                    )
+                    what = "standing display confirmation" if display_confirmed else "standing application"
+                else:
+                    return
+            elif kind in ("hold-confirm", "hold-complete"):
+                diff = None
+                cc = "baseline"
+                if baseline is not None:
+                    diff = _AE.compute_authoritative_diff(baseline, vc.goal_doc, vc.cfg.host_key)
+                    cc, _classes = _AE.analyze_diff_classes(
+                        diff,
+                        baseline_goal=baseline,
+                        proposed_goal=vc.goal_doc,
+                        pw_dir_resolver=_default_pw_dir_resolver,
+                        extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
+                    )
+                elif kind == "hold-complete":
+                    return  # the locked path refuses `no_applied_baseline`
+                _d, _s, completeness = _render_change_briefing_ex(vc, baseline_goal=baseline, diff=diff, ceremony_class=cc)
+                what = "hold display confirmation" if kind == "hold-confirm" else "hold completion"
+            else:
+                return
+            _require_complete_display(vc.cfg, completeness, what=what)
+    except DeviceValidateError as exc:
+        if exc.code == "display_incomplete":
+            raise
+
+
 def propose_release(
     state_dir: Path,
     *,
@@ -11763,6 +11950,16 @@ def propose_release(
         rollback_anchor=rollback_anchor,
         rollback_anchor_path=rollback_anchor_path,
         allow_same_fs_anchor=allow_same_fs_anchor,
+    )
+    _pinned_display_preflight_readonly(
+        abs_state_prop,
+        kind="propose",
+        release_source=release_source,
+        is_bundle=is_bundle,
+        revoked_versions=revoked_versions,
+        lock_timeout=lock_timeout,
+        now=now,
+        is_readoption=is_readoption,
     )
     return _propose_or_preview_release(
         abs_state_prop,
@@ -12396,6 +12593,20 @@ def accept_release(
             raise _map_enforcement_error(exc) from exc
         if gate_shape["record_kind"] != "per-change":
             _require_standing_grants_allowed(gate_cfg, what=f"accept of a {gate_shape['record_kind']!r} record")
+    # N6/E10 (#204): decide display completeness read-only BEFORE the staging directory, the state/output locks, abandoned
+    # staging cleanup, the mutating approval store and quarantine are touched.
+    _pinned_display_preflight_readonly(
+        abs_state,
+        kind="accept",
+        release_source=release_source,
+        is_bundle=is_bundle,
+        revoked_versions=revoked_versions,
+        lock_timeout=lock_timeout,
+        now=now,
+        is_readoption=is_readoption,
+        record_bytes=record_bytes,
+        display_confirmed=display_confirmed,
+    )
 
     with _staged_release_dir(
         abs_state,
@@ -12634,7 +12845,10 @@ def accept_release(
                         standing_display_binding = _build_hold_display_binding(vc, briefing_sha256=exp_st_brief_sha)
 
                 if vc.cfg.require_complete_display:
-                    vc = _materialize_v11_quarantine(abs_state, release_dir, vc)
+                    if not (record_kind == "per-change" and rec_shape["verdict"] == "reject"):
+                        # A per-change REJECT never activates anything, so it needs no quarantine copy; persisting one for a
+                        # rejected release would be a durable write on a refusal path.
+                        vc = _materialize_v11_quarantine(abs_state, release_dir, vc)
                     if display_evidence_sha is not None:
                         vc = dataclasses.replace(vc, display_complete_briefing_sha256=display_evidence_sha)
 
@@ -13138,6 +13352,15 @@ def confirm_hold_display_for_device(
         allow_same_fs_anchor=allow_same_fs_anchor,
         standing="hold-window display confirmation",
     )
+    _pinned_display_preflight_readonly(
+        abs_state,
+        kind="hold-confirm",
+        release_source=release_source,
+        is_bundle=is_bundle,
+        revoked_versions=revoked_versions,
+        lock_timeout=lock_timeout,
+        now=now,
+    )
     with _staged_release_dir(
         abs_state,
         release_source=release_source,
@@ -13155,6 +13378,8 @@ def confirm_hold_display_for_device(
                 revoked_versions=revoked_versions,
                 current_time=verify_time,
                 enforce_push_only_consent=False,
+                # `hold-confirm` records an acknowledgment only; it never activates the release, so it needs no quarantine copy.
+                write_quarantine=False,
             )
             # E4 re-check under the lock against the config the verified release actually loaded (closes the pre-lock TOCTOU window).
             _require_standing_grants_allowed(vc.cfg, what="hold-window display confirmation")
@@ -13263,6 +13488,15 @@ def complete_hold_for_device(
     )
     abs_proj = _resolve_output_abs_path(projection_out, label="projection_out")
     abs_pol = _resolve_output_abs_path(policy_symlink, label="policy_symlink")
+    _pinned_display_preflight_readonly(
+        abs_state,
+        kind="hold-complete",
+        release_source=release_source,
+        is_bundle=is_bundle,
+        revoked_versions=revoked_versions,
+        lock_timeout=lock_timeout,
+        now=now,
+    )
     with _staged_release_dir(
         abs_state,
         release_source=release_source,
@@ -13332,7 +13566,9 @@ def complete_hold_for_device(
                 _require_complete_display(vc.cfg, hold_done_completeness, what="hold completion")
                 if vc.cfg.require_complete_display:
                     vc = _materialize_v11_quarantine(abs_state, release_dir, vc)
-                    vc = dataclasses.replace(vc, display_complete_briefing_sha256=expected_briefing_sha_v2)
+                # N6/E10: the evidence digest is the one of the binding the owner actually confirmed (v2 unless the stored
+                # historical binding matches the R8 v1 encoding below).
+                matched_briefing_sha = expected_briefing_sha_v2
                 expected_display_binding = _build_hold_display_binding(
                     vc,
                     briefing_sha256=expected_briefing_sha_v2,
@@ -13363,6 +13599,9 @@ def complete_hold_for_device(
                         )
                         if _AE.jcs_equal(stored_db, {**cand_r8, "hold_id": stored_hid}):
                             expected_display_binding = cand_r8
+                            matched_briefing_sha = expected_briefing_sha_v1
+                if vc.cfg.require_complete_display:
+                    vc = dataclasses.replace(vc, display_complete_briefing_sha256=matched_briefing_sha)
                 # R12 M2 + R8 H2: Standing hold completion NEVER performs an owner transition; preserve independent witness `pinned_owners`!
                 hold_owners_budget = _extract_owners_for_authority_pin(vc.cfg, vc.goal_doc)
                 cur_w_hold = store.anchor.read_witness() if isinstance(store.anchor, _StrictFileRollbackAnchor) else None
@@ -13602,6 +13841,7 @@ def refresh_metadata_for_device(
                     _verify_v11_tombstone_context_against_anchor(
                         store, meta=vc.prior_meta, tombstone_ctx=active_verified_tctx_ref
                     )
+                    vc = _carry_forward_display_evidence(vc, prior_tombstone_ctx=active_verified_tctx_ref, store=store)
 
                 # R6 H1: Route EVERY changed full HWM (including same-target timestamp/snapshot refresh!)
                 # through the anchored transaction so pre-refresh snapshot restores cannot roll back TUF floors!
@@ -17502,6 +17742,136 @@ def _verify_file_witness_caller_authority_readonly(
         raise _map_enforcement_error(exc) from exc
 
 
+def _display_receipt_sha256(
+    *,
+    host_id: str,
+    release_version: int,
+    targets_sha256: str,
+    goal_sha256: str,
+    policy_tar_sha256: str,
+    projection_sha256: str,
+    display_complete_briefing_sha256: str,
+) -> str:
+    """Canonical digest binding a complete-display briefing digest to the exact accepted generation (N6/E10, #204).
+
+    The result is stored inside the generation's tombstone context, whose SHA-256 the anchor-attested ReplayStore and the
+    independent rollback-anchor witness commit; `release-meta.json` carries only the briefing digest, which must reproduce it.
+    """
+    doc = {
+        "kind": "display-completeness-receipt",
+        "version": 1,
+        "host_id": host_id,
+        "release_version": release_version,
+        "targets_sha256": targets_sha256,
+        "goal_sha256": goal_sha256,
+        "policy_tar_sha256": policy_tar_sha256,
+        "projection_sha256": projection_sha256,
+        "display_complete_briefing_sha256": display_complete_briefing_sha256,
+    }
+    return "sha256:" + _TUF.sha256_hex(_TUF.jcs_bytes(doc))
+
+
+def _receipt_for_meta(meta: GenerationMeta) -> str | None:
+    if meta.display_complete_briefing_sha256 is None:
+        return None
+    return _display_receipt_sha256(
+        host_id=meta.host_id,
+        release_version=meta.release_version,
+        targets_sha256=meta.targets_sha256,
+        goal_sha256=meta.goal_sha256,
+        policy_tar_sha256=meta.policy_tar_sha256,
+        projection_sha256=meta.projection_sha256,
+        display_complete_briefing_sha256=meta.display_complete_briefing_sha256,
+    )
+
+
+def _carry_forward_display_evidence(
+    vc: "_VerifiedRelease",
+    *,
+    prior_tombstone_ctx: Mapping[str, Any] | None,
+    store: Any | None,
+) -> "_VerifiedRelease":
+    """Metadata-only refresh of an identical goal+policy+projection keeps the PRIOR generation's display evidence, but only
+    after that evidence authenticates against the anchor-attested tombstone context (a tampered or unbound digest refuses the
+    refresh instead of being laundered into a new generation)."""
+    prior = vc.prior_meta
+    if not vc.cfg.require_complete_display or prior is None or vc.current_damaged:
+        return vc
+    ctx_has_receipt = isinstance(prior_tombstone_ctx, Mapping) and prior_tombstone_ctx.get("display_receipt_sha256") is not None
+    if prior.display_complete_briefing_sha256 is None and not ctx_has_receipt:
+        return vc  # a pre-pin generation: nothing to carry; `apply-user`/`run` keep refusing it
+    _require_generation_display_evidence(vc.cfg, prior, tombstone_ctx=prior_tombstone_ctx, store=store)
+    if not (
+        hmac.compare_digest(prior.goal_sha256, vc.goal_sha)
+        and hmac.compare_digest(prior.policy_tar_sha256, vc.policy_sha)
+        and hmac.compare_digest(prior.projection_sha256, vc.proj_sha)
+    ):
+        return vc
+    return dataclasses.replace(vc, display_complete_briefing_sha256=prior.display_complete_briefing_sha256)
+
+
+def _display_evidence_missing_error() -> DeviceValidateError:
+    return DeviceValidateError(
+        "REFUSED: this device pins require_complete_display but the active generation carries no verified "
+        "complete-display evidence; it was accepted before the pin took effect (or by a path that did not verify "
+        "completeness). Cut a NEW release (a changed goal or policy) and `propose` + `accept` it under the pin: re-proposing "
+        "an identical release is a no-op and records no new consent",
+        code="display_incomplete",
+        details={"display_incomplete_reasons": ["generation:display_evidence_missing"]},
+    )
+
+
+def _require_generation_display_evidence(
+    cfg: DeviceConfig,
+    meta: GenerationMeta,
+    *,
+    tombstone_ctx: Mapping[str, Any] | None,
+    store: Any | None,
+) -> None:
+    """Refuse a `require_complete_display` device's active generation unless it carries AUTHENTICATED display evidence.
+
+    `tombstone_ctx` must already be digest-authenticated against `release-meta.json` and, through `store`, the anchor-attested
+    ReplayStore/witness (see `_verify_v11_tombstone_context_against_anchor`). The receipt recomputed from the generation's own
+    identity and its briefing digest must equal the receipt committed in that context, so a stale, forged, stripped or
+    cross-generation digest in `release-meta.json` (pre-pin generations included) is an integrity failure, never a pass.
+    A generation with no evidence anywhere (accepted before the pin took effect) is `display_incomplete`, which needs an owner.
+    """
+    if not cfg.require_complete_display:
+        return
+    ctx_receipt = tombstone_ctx.get("display_receipt_sha256") if isinstance(tombstone_ctx, Mapping) else None
+    if meta.display_complete_briefing_sha256 is None:
+        if ctx_receipt is None:
+            raise _display_evidence_missing_error()
+        raise DeviceValidateError(
+            "REFUSED: anchor-attested tombstone context commits a complete-display receipt but release-meta.json carries none "
+            "(evidence stripped)",
+            code="integrity_error",
+            details={"display_incomplete_reasons": ["generation:display_evidence_stripped"]},
+        )
+    if store is None or tombstone_ctx is None:
+        raise DeviceValidateError(
+            "REFUSED: cannot authenticate the complete-display evidence of the active generation (no approval store)",
+            code="integrity_error",
+            details={"display_incomplete_reasons": ["generation:display_evidence_unauthenticated"]},
+        )
+    if not isinstance(ctx_receipt, str):
+        raise DeviceValidateError(
+            "REFUSED: release-meta.json claims complete-display evidence that the anchor-attested tombstone context does not "
+            "commit (forged or pre-pin generation)",
+            code="integrity_error",
+            details={"display_incomplete_reasons": ["generation:display_evidence_unbound"]},
+        )
+    expected = _receipt_for_meta(meta)
+    assert expected is not None
+    if not hmac.compare_digest(expected, ctx_receipt):
+        raise DeviceValidateError(
+            "REFUSED: complete-display evidence in release-meta.json does not match the receipt committed for this generation "
+            "(stale, swapped or forged)",
+            code="integrity_error",
+            details={"display_incomplete_reasons": ["generation:display_evidence_mismatch"]},
+        )
+
+
 def _verify_v11_tombstone_context_against_anchor(
     store: Any | None,
     *,
@@ -17776,16 +18146,6 @@ def apply_v11_user_state(
                 f"REFUSED: apply-user requires active Schema v11 generation (got v{goal_doc.get('schema_version')})",
                 code="unsupported_schema_version",
             )
-        if cfg.require_complete_display and meta.display_complete_briefing_sha256 is None:
-            # N6/E10 (#204): the active generation must carry the device's own evidence that the transition that produced
-            # it was accepted against a COMPLETE display. A generation accepted before the pin took effect (or by any path
-            # that did not verify completeness) is refused; it is never compared with itself.
-            raise DeviceValidateError(
-                "REFUSED: this device pins require_complete_display but the active generation carries no verified "
-                "complete-display evidence; re-propose and accept the release under the pin",
-                code="display_incomplete",
-                details={"display_incomplete_reasons": ["generation:display_evidence_missing"]},
-            )
         # Step 9 "approved equals applied" gate before actuating user entries on consented/enrolled devices.
         witness_state = _inspect_independent_witness_state(
             abs_state,
@@ -17848,6 +18208,10 @@ def apply_v11_user_state(
         )
         assert tombstone_ctx is not None
         _verify_v11_tombstone_context_against_anchor(store_apply, meta=meta, tombstone_ctx=tombstone_ctx)
+        # N6/E10 (#204): the active generation must carry the device's own AUTHENTICATED evidence that the transition that
+        # produced it was accepted against a COMPLETE display (a pre-pin generation, or a forged/stripped/swapped digest, is
+        # refused). Nothing has been actuated, staged or published at this point.
+        _require_generation_display_evidence(cfg, meta, tombstone_ctx=tombstone_ctx, store=store_apply)
         # H8/M1/M3/M7: Cryptographically authenticate & schema-validate EVERY retained/prepared generation; skip GC on any uncertainty!
         eff_root_apply = _load_effective_root_for_hwm(abs_state, hwm)
         retained_hashes, uncertain_gens = _collect_retained_v11_generation_hashes_locked(
@@ -18122,6 +18486,8 @@ def doctor_device_state(
                 snap_doc = _check_approval_parity(store_doc, goal_doc, current_hwm=hwm, allow_pending=False, read_only=True)
                 if tombstone_ctx is not None:
                     _verify_v11_tombstone_context_against_anchor(store_doc, meta=meta, tombstone_ctx=tombstone_ctx)
+                if cfg.require_complete_display:
+                    _require_generation_display_evidence(cfg, meta, tombstone_ctx=tombstone_ctx, store=store_doc)
                 if cfg.disallow_standing_grants:
                     # E4: a device that pins `disallow_standing_grants` must NEVER hold a live standing grant or pending hold;
                     # finding one means the store was tampered with or populated out of band.
@@ -18132,6 +18498,10 @@ def doctor_device_state(
                             + "; ".join(standing_problems),
                             code="standing_grant_present",
                         )
+            elif cfg.require_complete_display:
+                # No store to authenticate against: same refusal `apply-user` / `run` would raise (missing evidence stays
+                # `display_incomplete`; present-but-unauthenticable evidence is an integrity failure).
+                _require_generation_display_evidence(cfg, meta, tombstone_ctx=tombstone_ctx, store=None)
         except DeviceValidateError as exc:
             consent_findings.append(
                 {
@@ -22052,7 +22422,6 @@ def _run_converge_impl(
             if current is None:
                 raise DeviceValidateError("REFUSED: no active verified generation in state_dir/current", code="integrity_error")
             gen_name, meta, goal_doc, _goal_bytes, projection_bytes = current
-
             # Read & SHA-256 verify `policy-tree.tar` into memory strictly through pinned `run_state_dfd`
             # (zero disk staging before contention/authority gates pass — R26 M1!).
             gen_dfd_run = _open_owned_subdir_at(
@@ -22167,6 +22536,38 @@ def _run_converge_impl(
             _require_n1_consent_provisioned(
                 cfg, approval_present=approval_present, consent_enrolled=consent_enrolled, what="running cf-agent"
             )
+            if cfg.require_complete_display:
+                # N6/E10 (#204): a pinned device never converges a generation that lacks AUTHENTICATED display-completeness
+                # evidence. Checked here (read-only store, read-only tombstone context) BEFORE the mutating approval store is
+                # opened and before anything is staged, published or launched.
+                if int(goal_doc.get("schema_version", 0)) < 11:
+                    raise _display_evidence_missing_error()  # a pre-v11 generation can carry no v11 evidence
+                _run_tctx = _read_v11_tombstone_context_locked(
+                    abs_state,
+                    gen_name=gen_name,
+                    goal_doc=goal_doc,
+                    expected_goal_sha256=meta.goal_sha256,
+                    expected_ctx_sha256=meta.v11_tombstone_context_sha256,
+                    pw_dir_resolver=_default_pw_dir_resolver,
+                    extra_state_dirs=_state_dir_extra_paths(abs_state, cfg),
+                    required=True,
+                )
+                assert _run_tctx is not None
+                _run_ro_store = (
+                    _open_approval_store(
+                        abs_state,
+                        cfg,
+                        create_if_missing=False,
+                        rollback_anchor=rollback_anchor,
+                        rollback_anchor_path=rollback_anchor_path,
+                        allow_same_fs_anchor=allow_same_fs_anchor,
+                        read_only=True,
+                    )
+                    if approval_present
+                    else None
+                )
+                _verify_v11_tombstone_context_against_anchor(_run_ro_store, meta=meta, tombstone_ctx=_run_tctx)
+                _require_generation_display_evidence(cfg, meta, tombstone_ctx=_run_tctx, store=_run_ro_store)
             store_for_launch: Any | None = None
             if approval_present or consent_enrolled:
                 try:

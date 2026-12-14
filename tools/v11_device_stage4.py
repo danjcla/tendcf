@@ -1767,7 +1767,8 @@ def stage_v11_release_content(
 # ---------------------------------------------------------------------------
 
 
-def _decode_utf8_lines_keepends(data: bytes) -> list[str] | None:
+def _decode_utf8_line_pairs(data: bytes) -> list[tuple[str, str]] | None:
+    """Decode `data` into `(raw_line, rendered_line)` pairs, or `None` for binary/non-UTF-8 input."""
     if b"\x00" in data:
         return None
     try:
@@ -1776,17 +1777,34 @@ def _decode_utf8_lines_keepends(data: bytes) -> list[str] | None:
         return None
     # M4: Preserve line endings (LF vs CRLF vs missing trailing newline)!
     raw_lines = text.splitlines(keepends=True)
-    out: list[str] = []
+    out: list[tuple[str, str]] = []
     for ln in raw_lines:
         if ln.endswith("\r\n"):
-            out.append(ln[:-2] + "<CRLF>\n")
+            out.append((ln, ln[:-2] + "<CRLF>\n"))
         elif ln.endswith("\r"):
-            out.append(ln[:-1] + "<CR>\n")
+            out.append((ln, ln[:-1] + "<CR>\n"))
         elif ln.endswith("\n"):
-            out.append(ln)
+            out.append((ln, ln))
         else:
-            out.append(ln + "\n\\ No newline at end of file\n")
+            out.append((ln, ln + "\n\\ No newline at end of file\n"))
     return out
+
+
+def _decode_utf8_lines_keepends(data: bytes) -> list[str] | None:
+    pairs = _decode_utf8_line_pairs(data)
+    return None if pairs is None else [rendered for _raw, rendered in pairs]
+
+
+def _rendered_lines_collide(*pair_lists: Sequence[tuple[str, str]]) -> bool:
+    """True when two RAW-distinct lines render to the SAME text (the line-ending markers are not injective: a real CRLF line
+    and a literal `<CRLF>` line render identically), so a unified diff could silently treat a changed line as unchanged."""
+    seen: dict[str, str] = {}
+    for pairs in pair_lists:
+        for raw, rendered in pairs:
+            prior = seen.setdefault(rendered, raw)
+            if prior != raw:
+                return True
+    return False
 
 
 def _format_unified_diff_bounded_ex(
@@ -1825,8 +1843,10 @@ def _format_unified_diff_bounded_ex(
             return "", 0, _V11C.GAP_DIFF_BUDGET_EXHAUSTED
         return msg, len(raw_m), _V11C.GAP_CONTENT_OVERSIZED
 
-    old_lines = _decode_utf8_lines_keepends(old_bytes) if old_bytes is not None else []
-    new_lines = _decode_utf8_lines_keepends(new_bytes) if new_bytes is not None else []
+    old_pairs = _decode_utf8_line_pairs(old_bytes) if old_bytes is not None else []
+    new_pairs = _decode_utf8_line_pairs(new_bytes) if new_bytes is not None else []
+    old_lines = None if old_pairs is None else [rendered for _raw, rendered in old_pairs]
+    new_lines = None if new_pairs is None else [rendered for _raw, rendered in new_pairs]
     if (old_bytes is not None and old_lines is None) or (new_bytes is not None and new_lines is None):
         o_desc = f"{o_len}B sha256:{hashlib.sha256(old_bytes).hexdigest()[:12]}" if old_bytes is not None else "absent"
         n_desc = f"{n_len}B sha256:{hashlib.sha256(new_bytes).hexdigest()[:12]}" if new_bytes is not None else "absent"
@@ -1837,6 +1857,10 @@ def _format_unified_diff_bounded_ex(
         return msg, len(raw_m), _V11C.GAP_CONTENT_BINARY
 
     assert old_lines is not None and new_lines is not None
+    assert old_pairs is not None and new_pairs is not None
+    # A raw-distinct pair that renders identically can sit inside an `equal` diff block and be silently shown as unchanged
+    # even when OTHER lines differ and the diff is non-empty: never report such a diff as complete.
+    collision = _rendered_lines_collide(old_pairs, new_pairs)
     cap = min(MAX_DIFF_BYTES_PER_FILE, budget_remaining)
     trunc_suffix = "\n... <diff truncated>"
     trunc_bytes = len(trunc_suffix.encode("utf-8"))
@@ -1887,7 +1911,7 @@ def _format_unified_diff_bounded_ex(
         if len(rendered.encode("utf-8")) + trunc_bytes <= cap:
             rendered = (rendered + trunc_suffix) if rendered else trunc_suffix.lstrip("\n")
     raw_out = rendered.encode("utf-8")
-    return rendered, len(raw_out), truncated
+    return rendered, len(raw_out), truncated or (_V11C.GAP_CONTENT_DIGEST_ONLY if collision else None)
 
 
 def _format_unified_diff_bounded(
@@ -2102,14 +2126,14 @@ def render_v11_briefing_annotations(
                 ("file", "file", file_targets),
                 ("artifact-tree", "tree", tree_targets),
             ):
-                bucket = kinds.get(bucket_name)
-                if bucket is None:
-                    continue
+                if bucket_name not in kinds:
+                    continue  # an ABSENT bucket key is "no hunks of this kind"; a PRESENT null/non-Mapping bucket is malformed
+                bucket = kinds[bucket_name]
                 if not isinstance(bucket, Mapping):
                     display_gaps.append((_V11C.GAP_ENTRY_NON_RENDERABLE, gap_scope, 1))
                     continue
                 for ident, hunk in sorted(bucket.items()):
-                    if isinstance(hunk, Mapping):
+                    if isinstance(hunk, Mapping) and ("old" in hunk or "new" in hunk):
                         target_list.append((dom_name, ident, hunk.get("old"), hunk.get("new")))
                     else:
                         display_gaps.append((_V11C.GAP_ENTRY_NON_RENDERABLE, gap_scope, 1))
@@ -2899,6 +2923,11 @@ def validate_v11_tombstone_context(
     entries = ctx.get("entries")
     if not isinstance(entries, Mapping):
         raise V11Stage4Error("tombstone context missing entries mapping", code="tombstone_context_mismatch")
+    receipt = ctx.get("display_receipt_sha256")
+    if receipt is not None and not (
+        isinstance(receipt, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", receipt) is not None
+    ):
+        raise V11Stage4Error("invalid display_receipt_sha256 in tombstone context", code="tombstone_context_mismatch")
     eff_pw = pw_dir_resolver if pw_dir_resolver is not None else default_pw_dir_resolver
 
     expected_keys = _collect_goal_explicit_tombstone_keys(goal_doc)
@@ -2946,10 +2975,14 @@ def build_v11_tombstone_context(
     prior_tombstone_context: Mapping[str, Any] | None = None,
     goal_sha256: str | None = None,
     prior_goal_sha256: str | None = None,
+    display_receipt_sha256: str | None = None,
     pw_dir_resolver: Callable[[str], str | None] | None = None,
     extra_state_dirs: Collection[str] = (),
 ) -> dict[str, Any]:
     """Capture authenticated previous owner & authorized scope for every explicit v11 tombstone (H1/H4).
+
+    `display_receipt_sha256` (N6/E10, #204) binds the accepted transition's complete-display receipt into this document. The
+    context's SHA-256 is committed in the anchor-attested ReplayStore, so the receipt is authenticated by the same chain.
 
     - Present -> absent ordinary transitions retain `previous_owner` and `authorized_scope="ordinary"`.
     - Carried-forward absent -> absent tombstones MUST inherit from `prior_tombstone_context` (fail closed if missing!).
@@ -3036,6 +3069,8 @@ def build_v11_tombstone_context(
         out["goal_sha256"] = goal_sha256
     if prior_goal_sha256 is not None:
         out["prior_goal_sha256"] = prior_goal_sha256
+    if display_receipt_sha256 is not None:
+        out["display_receipt_sha256"] = display_receipt_sha256
     validate_v11_tombstone_context(
         out,
         goal_doc,
@@ -5120,6 +5155,9 @@ _DOCTOR_OWNER_CODES: frozenset[str] = frozenset(
         "approval_required",
         "pending_owner_consent",
         "pending_release_needs_owner",
+        # N6/E10 (#204): a `require_complete_display` device whose active generation carries no display evidence (accepted
+        # before the pin) needs the owner to cut and accept a new release; a tampered/unbound digest is `integrity_error`.
+        "display_incomplete",
     }
 )
 # `needs-release`: the verified TUF metadata on the device is expired; only a fresh signed release resolves it.

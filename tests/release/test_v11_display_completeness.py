@@ -19,8 +19,11 @@ import importlib.util
 import io
 import json
 import contextlib
+import functools
 import os
+import hashlib
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -71,16 +74,43 @@ def _sha(raw: bytes) -> str:
     return _H._sha256_pref(raw)
 
 
-def _core_snapshot(state: Path, anchor: Path | None = None) -> dict[str, tuple[Any, ...]]:
-    """Byte-exact snapshot of EVERYTHING a display-incomplete refusal must leave alone.
+def _strict_snapshot(root: Path) -> dict[str, tuple[Any, ...]]:
+    """Identity-exact snapshot of a tree: `(st_dev, st_ino, st_size, sha256)` per file, `(st_dev, st_ino, mode)` per directory.
 
-    The whole state directory (approval store, `consent-enrolled.json`, HWM, `current`, generations, `quarantine/`,
-    `rejects/`, projection, config) plus the independent rollback-anchor directory (witness). Only `staging/` is excluded:
-    it is the per-call temporary unpack area that every call creates and removes itself.
+    Unlike a content-only snapshot, an atomic rewrite of a byte-identical file (new inode), a re-created lock file or an
+    abandoned-staging cleanup is a visible change. mtimes are excluded.
     """
-    snap = {k: v for k, v in _U._snapshot(state).items() if k.split("/", 1)[0] != "staging"}
+    out: dict[str, tuple[Any, ...]] = {}
+    if not os.path.lexists(root):
+        return out
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for name in sorted(dirnames) + sorted(filenames):
+            p = Path(dirpath) / name
+            rel = str(p.relative_to(root))
+            st = os.lstat(p)
+            if stat.S_ISLNK(st.st_mode):
+                out[rel] = ("link", st.st_dev, st.st_ino, os.readlink(p))
+            elif stat.S_ISDIR(st.st_mode):
+                out[rel] = ("dir", st.st_dev, st.st_ino, stat.S_IMODE(st.st_mode))
+            elif stat.S_ISREG(st.st_mode):
+                out[rel] = ("file", st.st_dev, st.st_ino, st.st_size, stat.S_IMODE(st.st_mode), hashlib.sha256(p.read_bytes()).hexdigest())
+            else:
+                out[rel] = ("special", st.st_dev, st.st_ino, stat.S_IFMT(st.st_mode))
+    return out
+
+
+def _core_snapshot(state: Path, anchor: Path | None = None) -> dict[str, tuple[Any, ...]]:
+    """Identity-exact snapshot of EVERYTHING a display-incomplete refusal must leave alone.
+
+    The whole device directory that contains `state` (so the state directory with its approval store, `lock`,
+    `consent-enrolled.json`, HWM, `current`, generations, `staging/`, `quarantine/`, `rejects/` and config, the independent
+    rollback-anchor directory, and every external output parent such as `projection_out` / `policy_symlink` / the home
+    directory) plus the anchor's own directory when it lives elsewhere.
+    """
+    snap = {f"device:{k}": v for k, v in _strict_snapshot(state.parent).items()}
     if anchor is not None:
-        snap.update({f"anchor:{k}": v for k, v in _U._snapshot(anchor.parent).items()})
+        snap.update({f"anchor:{k}": v for k, v in _strict_snapshot(anchor.parent).items()})
     return snap
 
 
@@ -517,6 +547,48 @@ class TestStage4FidelityRound2(unittest.TestCase):
         ann2, _ = self._file_change(b"", b"\n")
         self.assertTrue(_DC.from_doc(ann2["display_completeness"]).complete)  # a real `+` line is shown
 
+    def test_mixed_edit_with_a_hidden_colliding_line_is_never_complete_in_files(self) -> None:
+        # Round 3: a REAL `foo\r\n` line and a LITERAL `foo<CRLF>` line render identically; with another line also changed
+        # the line diff is non-empty, so the colliding line used to be shown as unchanged under `complete=True`.
+        ann, _ = self._file_change(b"foo\r\nbar\n", b"foo<CRLF>\nbaz\n")
+        self.assertEqual(_DC.from_doc(ann["display_completeness"]).reason_codes(), ("file:content_digest_only",))
+        self.assertIn("baz", "".join(ann["file_diffs"].values()))  # the ordinary change is still displayed
+        # same for a bare CR vs a literal `<CR>` marker line
+        ann_cr, _ = self._file_change(b"foo\rbar\n", b"foo<CR>\nbaz\n")
+        self.assertEqual(_DC.from_doc(ann_cr["display_completeness"]).reason_codes(), ("file:content_digest_only",))
+        # a mixed edit without any collision stays complete
+        ann_ok, _ = self._file_change(b"foo\r\nbar\n", b"foo\r\nbaz\n")
+        self.assertTrue(_DC.from_doc(ann_ok["display_completeness"]).complete)
+
+    def test_mixed_edit_with_a_hidden_colliding_line_is_never_complete_in_trees(self) -> None:
+        old_t = _mk_tar([("a.txt", "file", 0o644, b"foo\r\nbar\n")])
+        new_t = _mk_tar([("a.txt", "file", 0o644, b"foo<CRLF>\nbaz\n")])
+        ann, _ = self._tree_change(old_t, new_t)
+        self.assertEqual(_DC.from_doc(ann["display_completeness"]).reason_codes(), ("tree:content_digest_only",))
+        ok_new = _mk_tar([("a.txt", "file", 0o644, b"foo\r\nbaz\n")])
+        ann_ok, _ = self._tree_change(old_t, ok_new)
+        self.assertTrue(_DC.from_doc(ann_ok["display_completeness"]).complete)
+
+    def test_direct_stage4_malformed_leaves_and_null_buckets_are_non_renderable(self) -> None:
+        # Round 3: an EMPTY leaf `{}` (neither `old` nor `new`) used to be skipped through the equal-digest fast path.
+        goal = _H._build_v11_goal(policy_tar_bytes=self.pol)
+
+        def verdict(hunks: Any) -> tuple[str, ...]:
+            ann, _ = _V11S4.render_v11_briefing_annotations(
+                self.state, baseline_goal=goal, proposed_goal=goal, diff={"hunks": hunks}, ledger_rows=[]
+            )
+            return _DC.from_doc(ann["display_completeness"]).reason_codes()
+
+        self.assertEqual(verdict({"dotfiles": {"file": {"/h/f": {}}}}), ("file:entry_non_renderable",))
+        self.assertEqual(verdict({"dotfiles": {"artifact-tree": {"t": {}}}}), ("tree:entry_non_renderable",))
+        self.assertEqual(verdict({"dotfiles": {"file": None}}), ("file:entry_non_renderable",))
+        self.assertEqual(verdict({"dotfiles": {"artifact-tree": None}}), ("tree:entry_non_renderable",))
+        # an ABSENT bucket key (and a present-but-empty bucket) is still "no hunks of this kind"
+        self.assertEqual(verdict({"dotfiles": {}}), ())
+        self.assertEqual(verdict({"dotfiles": {"file": {}, "artifact-tree": {}}}), ())
+        # a real leaf whose old/new keys are present (even as null) is not malformed
+        self.assertEqual(verdict({"dotfiles": {"file": {"/h/f": {"old": None, "new": None}}}}), ())
+
     # -- trees -------------------------------------------------------------------------------------------------------
     def _tree_change(self, old_tar: bytes, new_tar: bytes) -> tuple[dict[str, Any], list[str]]:
         entries = {}
@@ -589,7 +661,12 @@ class TestStage4FidelityRound2(unittest.TestCase):
         self.assertEqual(verdict({"dotfiles": {"artifact-tree": ["x"]}}), ("tree:entry_non_renderable",))
         self.assertEqual(verdict({"dotfiles": {"artifact-tree": {"t": "oops"}}}), ("tree:entry_non_renderable",))
         self.assertEqual(verdict({"dotfiles": {"file": {"/h/f": "oops"}}}), ("file:entry_non_renderable",))
-        self.assertEqual(verdict({"dotfiles": {"file": None, "artifact-tree": None}}), ())  # absent buckets are simply empty
+        # a PRESENT-but-null bucket is malformed (Round 3); only an ABSENT bucket key means "no hunks of this kind"
+        self.assertEqual(
+            verdict({"dotfiles": {"file": None, "artifact-tree": None}}),
+            ("file:entry_non_renderable", "tree:entry_non_renderable"),
+        )
+        self.assertEqual(verdict({"dotfiles": {}}), ())
 
 
 # ---------------------------------------------------------------------------
@@ -823,6 +900,49 @@ class TestRendererBudgets(unittest.TestCase):
         # a not-yet-migrated domain WITHOUT entries is not inventoried (and does not change the legacy briefing shape)
         doc_none, _s, _dc = adoption(0, nym_entries=False)
         self.assertNotIn("later", doc_none["initial_scope"]["domains"])
+
+    def test_unpinned_pre_v11_first_adoption_keeps_its_historical_digest(self) -> None:
+        # Round 3: the digests below were generated by the UNMODIFIED `origin/master` renderer (`git archive origin/master
+        # tools`) for exactly this goal, so an unpinned v9/v10 first adoption of a goal with a populated `not-yet-migrated`
+        # domain must still produce those bytes; only pinned devices and v11+ goals inventory the extra domain.
+        host = "mac-dc204-key"
+
+        def goal(sv: int) -> dict[str, Any]:
+            return {
+                "schema_version": sv,
+                "host": host,
+                "domains": {
+                    "device-trust": {
+                        "coverage": "comprehensive",
+                        "entries": {"trust-policy": {"consent": {"local_yes_required": True, "state": "present", "tier": "consented"}}},
+                    },
+                    "dotfiles": {"coverage": "comprehensive", "entries": {"file": {"/h/m000": {"state": "absent"}}}},
+                    "later": {
+                        "coverage": "not-yet-migrated",
+                        "entries": {"file": {"/h/n000": {"state": "absent"}, "/h/n001": {"state": "absent"}}},
+                    },
+                    "waived": {"coverage": "deliberately-unmanaged"},
+                },
+            }
+
+        golden = {
+            9: "sha256:4048d5107511654e1d6063738bb65493ad6282d90734447c06d25bda6c92a8bc",
+            10: "sha256:9f1612f077a8d9d647930397a6c59822d37f8665a520151e647d45db2e22f85a",
+        }
+        for sv, want in golden.items():
+            vc = _stub_vc(goal(sv), pinned=False)
+            vc.cfg.host_key = host
+            doc, sha, dc = _render_ex(vc, baseline=None, diff=None)
+            self.assertEqual(sha, want, f"v{sv} unpinned first-adoption digest drifted from origin/master")
+            self.assertIsNone(dc)
+            self.assertEqual(sorted(doc["initial_scope"]["domains"]), ["device-trust", "dotfiles"])
+            self.assertNotIn("later/file", "".join(doc["summary"]))
+            # a pinned pre-v11 device inventories the populated not-yet-migrated domain (and so changes the digest)
+            pvc = _stub_vc(goal(sv), pinned=True)
+            pvc.cfg.host_key = host
+            pdoc, psha, _pdc = _render_ex(pvc, baseline=None, diff=None)
+            self.assertNotEqual(psha, want)
+            self.assertEqual(sorted(pdoc["initial_scope"]["domains"]), ["device-trust", "dotfiles", "later"])
 
     def test_verdict_is_embedded_in_the_hashed_briefing_for_v11_only(self) -> None:
         # schema < 11: no new key, digest of legacy briefings unchanged by this feature
@@ -1311,6 +1431,496 @@ class TestStandingAndHoldGates(_E2EBase):
                 self.assertEqual(cm.exception.code, "display_incomplete", label)
                 self.assertIn("hunks:entry_cap_exceeded", str(cm.exception), label)
             self.assertEqual(_core_snapshot(dev.state, dev.anchor), before)
+
+
+class TestZeroWriteRefusalsRound3(_E2EBase):
+    """Round 3: a display-incomplete refusal on a pinned device writes NOTHING: no lock file, staging, store, quarantine or output.
+
+    Every case is run twice, `warm` (an ordinary initialised device) and `cold` (the lock file is absent, an abandoned
+    staging directory is waiting to be reclaimed and `quarantine/` does not exist), with an identity-exact snapshot
+    (`st_dev`, `st_ino`, size, sha256) of the whole device directory, anchor directory and output parents.
+    """
+
+    PIN = {"require_complete_display": True}
+
+    def _cold(self, dev: Any) -> None:
+        stale = dev.state / "staging" / "tendcf-apply-abandoned"
+        stale.mkdir(parents=True, mode=0o700)
+        (stale / ".active.lock").write_bytes(b"")
+        (stale / "payload").write_bytes(b"stale\n")
+        os.unlink(dev.state / "lock")
+        shutil.rmtree(dev.state / "quarantine", ignore_errors=True)
+
+    def _refused(self, dev: Any, call: Any, *, cold: bool, label: str) -> None:
+        if cold:
+            self._cold(dev)
+        else:
+            shutil.rmtree(dev.state / "quarantine", ignore_errors=True)
+        before = _core_snapshot(dev.state, dev.anchor)
+        with self.assertRaises(_DV.DeviceValidateError, msg=label) as cm:
+            call()
+        self.assertEqual(cm.exception.code, "display_incomplete", f"{label}: {cm.exception}")
+        self.assertIn("hunks:entry_cap_exceeded", str(cm.exception), label)
+        after = _core_snapshot(dev.state, dev.anchor)
+        self.assertEqual(after, before, f"{label}: refusal wrote {sorted(set(after) ^ set(before))}")
+        if cold:
+            self.assertFalse(os.path.lexists(dev.state / "lock"), f"{label}: the lock file was re-created")
+            self.assertTrue((dev.state / "staging" / "tendcf-apply-abandoned" / "payload").exists(), label)
+        self.assertFalse(os.path.lexists(dev.state / "quarantine"), f"{label}: quarantine was written")
+
+    def test_propose_refusal_writes_nothing(self) -> None:
+        for cold in (False, True):
+            with _env():
+                dev = self._device(33, self.PIN)
+                rel2 = dev.release2(b"v2\n")
+                self._refused(dev, functools.partial(self.propose, dev, rel2), cold=cold, label=f"propose cold={cold}")
+
+    def test_per_change_accept_refusal_writes_nothing(self) -> None:
+        for cold in (False, True):
+            with _env():
+                dev = self._device(33, None)
+                rel2 = dev.release2(b"v2\n")
+                prop = self.propose(dev, rel2)
+                record = _per_change_record(prop, seq=2, briefing=True)
+                dev.rewrite_config(require_complete_display=True)
+                (dev.root / "out").mkdir(mode=0o700)
+                proj, pol = dev.root / "out" / "proj.json", dev.root / "out" / "policy-link"
+                self._refused(
+                    dev,
+                    functools.partial(
+                        _DV.accept_release,
+                        dev.state,
+                        release_source=rel2,
+                        record_bytes=record,
+                        projection_out=proj,
+                        policy_symlink=pol,
+                        **self.kw,
+                    ),
+                    cold=cold,
+                    label=f"accept cold={cold}",
+                )
+                self.assertEqual(os.listdir(dev.root / "out"), [], "an external output parent lock/file was created")
+
+    def test_standing_accept_refusal_writes_nothing(self) -> None:
+        for mode in ("standing-approval", "hold-window"):
+            for cold in (False, True):
+                with _env(), _no_carve_out():
+                    dev = self._device(33, self.PIN)
+                    nonce = _enroll_grant(dev, mode)
+                    rel2 = dev.release2(b"v2\n")
+                    rec = _standing_application(dev, nonce, b"v2\n")
+                    (dev.root / "out").mkdir(mode=0o700)
+                    proj = dev.root / "out" / "proj.json"
+                    self._refused(
+                        dev,
+                        functools.partial(
+                            _DV.accept_release, dev.state, release_source=rel2, record_bytes=rec, projection_out=proj, **self.kw
+                        ),
+                        cold=cold,
+                        label=f"standing {mode} cold={cold}",
+                    )
+                    self.assertEqual(os.listdir(dev.root / "out"), [])
+
+    def test_hold_confirm_and_complete_refusals_write_nothing(self) -> None:
+        for cold in (False, True):
+            with _env(), _no_carve_out():
+                dev = self._device(33, None)
+                nonce = _enroll_grant(dev, "hold-window")
+                rel2 = dev.release2(b"v2\n")
+                hold_id = _DV.accept_release(
+                    dev.state, release_source=rel2, record_bytes=_standing_application(dev, nonce, b"v2\n"), **self.kw
+                )["hold_id"]
+                briefing_sha = _DV.render_hold_briefing_for_device(dev.state, release_source=rel2, **self.kw)["briefing_sha256"]
+                dev.rewrite_config(require_complete_display=True)
+                (dev.root / "out").mkdir(mode=0o700)
+                proj = dev.root / "out" / "proj.json"
+                self._refused(
+                    dev,
+                    functools.partial(
+                        _DV.confirm_hold_display_for_device,
+                        dev.state,
+                        release_source=rel2,
+                        briefing_sha256=briefing_sha,
+                        hold_id=hold_id,
+                        **self.kw,
+                    ),
+                    cold=cold,
+                    label=f"hold-confirm cold={cold}",
+                )
+                self._refused(
+                    dev,
+                    functools.partial(
+                        _DV.complete_hold_for_device,
+                        dev.state,
+                        release_source=rel2,
+                        hold_id=hold_id,
+                        projection_out=proj,
+                        **self.kw,
+                    ),
+                    cold=False,
+                    label=f"hold-complete cold={cold}",
+                )
+                self.assertEqual(os.listdir(dev.root / "out"), [])
+
+    def test_per_change_reject_on_a_pinned_device_writes_no_quarantine(self) -> None:
+        with _env():
+            dev = self._device(33, None)
+            rel2 = dev.release2(b"v2\n")
+            prop = self.propose(dev, rel2)
+            dev.rewrite_config(require_complete_display=True)
+            shutil.rmtree(dev.state / "quarantine", ignore_errors=True)
+            res = _DV.accept_release(
+                dev.state,
+                release_source=rel2,
+                record_bytes=_per_change_record(prop, seq=2, briefing=True, verdict="reject", refused=["dotfiles"]),
+                **self.kw,
+            )
+            self.assertEqual(res["decision"], "rejected", res)
+            self.assertFalse(os.path.lexists(dev.state / "quarantine"), "a rejected release was quarantined")
+
+    def test_a_config_that_becomes_pinned_after_the_pre_lock_read_suppresses_quarantine_writes(self) -> None:
+        # TOCTOU: `cfg_pre` (read before the lock) says unpinned, the LOCKED config says pinned.
+        with _env():
+            dev = self._device(2, None)
+            rel2 = dev.release2(b"v2\n")
+            cfg_pre = _DV._load_device_config_if_present(dev.state)
+            self.assertFalse(cfg_pre.require_complete_display)
+            dev.rewrite_config(require_complete_display=True)
+            shutil.rmtree(dev.state / "quarantine", ignore_errors=True)
+            vc = _DV._verify_release_under_lock(
+                dev.state, cfg_pre=cfg_pre, release_dir=rel2, revoked_versions=(), current_time=NOW,
+                enforce_push_only_consent=False, write_quarantine=True,
+            )
+            self.assertTrue(vc.cfg.require_complete_display)
+            self.assertFalse(os.path.lexists(dev.state / "quarantine"), "verification quarantined under a pinned locked config")
+            # ... and the unpinned control still quarantines
+            dev.rewrite_config(require_complete_display=False)
+            _DV._verify_release_under_lock(
+                dev.state, cfg_pre=cfg_pre, release_dir=rel2, revoked_versions=(), current_time=NOW,
+                enforce_push_only_consent=False, write_quarantine=True,
+            )
+            self.assertTrue(os.path.lexists(dev.state / "quarantine"))
+
+
+def _tamper_active_meta(dev: Any, **changes: Any) -> None:
+    """Rewrite the ACTIVE generation's `release-meta.json` (an out-of-band edit of device state); `None` deletes a key."""
+    path = (dev.state / "current").resolve() / "release-meta.json"
+    doc = json.loads(path.read_bytes())
+    for key, value in changes.items():
+        if value is None:
+            doc.pop(key, None)
+        else:
+            doc[key] = value
+    os.chmod(path, 0o600)
+    path.write_bytes(_H._TUF.jcs_bytes(doc))
+    os.chmod(path, 0o400)
+
+
+FORGED_SHA = "sha256:" + "ab" * 32
+
+
+def _run_cmd(dev: Any, out: Path, **kw: Any) -> tuple[int, dict[str, Any]]:
+    return _DV.run_converge(
+        dev.state,
+        projection_out=out,
+        command=[sys.executable, "-I", "-S", "-c", "import sys; sys.exit(0)"],
+        allow_same_fs_anchor=True,
+        verified_policy_env_contract=True,
+        **kw,
+    )
+
+
+class TestAuthenticatedEvidenceRound3(_E2EBase):
+    """Round 3: `release-meta.json` alone is never evidence. The digest must reproduce the receipt committed in the
+    anchor-attested tombstone context, at EVERY actuating entry point (`apply-user`, `run`) and in `doctor`."""
+
+    PIN = {"require_complete_display": True}
+
+    def _assert_actuation_refused(self, dev: Any, code: str, reason: str) -> None:
+        out = dev.root / "run-proj.json"
+        with self.assertRaises(_DV.DeviceValidateError, msg="apply-user") as cm:
+            dev.apply()
+        self.assertEqual(cm.exception.code, code, f"apply-user: {cm.exception}")
+        self.assertEqual(cm.exception.details["display_incomplete_reasons"], [reason])
+        self.assertFalse(any(dev.home.glob("f*.txt")), "apply-user actuated")
+        before = (_strict_snapshot(dev.state), _strict_snapshot(dev.anchor.parent))
+        with self.assertRaises(_DV.DeviceValidateError, msg="run") as cmr:
+            _run_cmd(dev, out)
+        self.assertEqual(cmr.exception.code, code, f"run: {cmr.exception}")
+        self.assertEqual(cmr.exception.details["display_incomplete_reasons"], [reason])
+        self.assertFalse(os.path.lexists(out), "run published projection_out before refusing")
+        self.assertEqual(
+            (_strict_snapshot(dev.state), _strict_snapshot(dev.anchor.parent)), before, "run wrote state before refusing"
+        )
+        rep = dev.doctor()
+        self.assertEqual(rep["status"], "findings", rep)
+        self.assertTrue(
+            any(f.get("kind") == "consent_witness_error" and f.get("code") == code for f in rep["findings"]), rep["findings"]
+        )
+        self.assertEqual(rep["halt_status"], "needs-owner" if code == "display_incomplete" else "integrity", rep)
+
+    def test_missing_evidence_on_a_pre_pin_generation_is_needs_owner_everywhere(self) -> None:
+        with _env():
+            dev = self._device(2, None)
+            dev.rewrite_config(require_complete_display=True)
+            self._assert_actuation_refused(dev, "display_incomplete", "generation:display_evidence_missing")
+
+    def test_forged_digest_on_a_pre_pin_generation_is_an_integrity_failure_everywhere(self) -> None:
+        with _env():
+            dev = self._device(2, None)
+            dev.rewrite_config(require_complete_display=True)
+            _tamper_active_meta(dev, display_complete_briefing_sha256=FORGED_SHA)
+            self._assert_actuation_refused(dev, "integrity_error", "generation:display_evidence_unbound")
+
+    def test_forged_digest_on_a_pin_accepted_generation_is_an_integrity_failure_everywhere(self) -> None:
+        with _env():
+            dev = self._device(2, self.PIN)
+            real = _active_meta(dev).display_complete_briefing_sha256
+            self.assertNotEqual(real, FORGED_SHA)
+            _tamper_active_meta(dev, display_complete_briefing_sha256=FORGED_SHA)
+            self._assert_actuation_refused(dev, "integrity_error", "generation:display_evidence_mismatch")
+
+    def test_stripped_evidence_on_a_pin_accepted_generation_is_an_integrity_failure(self) -> None:
+        with _env():
+            dev = self._device(2, self.PIN)
+            _tamper_active_meta(dev, display_complete_briefing_sha256=None)
+            self._assert_actuation_refused(dev, "integrity_error", "generation:display_evidence_stripped")
+
+    def test_cross_generation_swapped_digest_is_refused(self) -> None:
+        with _env():
+            dev = self._device(2, self.PIN)
+            gen1 = _active_meta(dev).display_complete_briefing_sha256
+            rel2 = dev.release2(b"v2\n")
+            prop = self.propose(dev, rel2)
+            res = _DV.accept_release(dev.state, release_source=rel2, record_bytes=_per_change_record(prop, seq=2, briefing=True), **self.kw)
+            self.assertEqual(res["decision"], "applied", res)
+            gen2 = _active_meta(dev).display_complete_briefing_sha256
+            self.assertNotEqual(gen1, gen2)
+            self.assertEqual(dev.apply()["status"], "applied")  # the genuine generation 2 actuates
+            _tamper_active_meta(dev, display_complete_briefing_sha256=gen1)
+            self._assert_actuation_refused_noapply(dev)
+
+    def _assert_actuation_refused_noapply(self, dev: Any) -> None:
+        with self.assertRaises(_DV.DeviceValidateError) as cm:
+            dev.apply()
+        self.assertEqual(cm.exception.code, "integrity_error")
+        self.assertEqual(cm.exception.details["display_incomplete_reasons"], ["generation:display_evidence_mismatch"])
+        with self.assertRaises(_DV.DeviceValidateError) as cmr:
+            _run_cmd(dev, dev.root / "run-proj2.json")
+        self.assertEqual(cmr.exception.code, "integrity_error")
+
+    def test_doctor_without_an_approval_store_still_refuses_missing_and_forged_evidence(self) -> None:
+        """The no-store `doctor` branch (a device that never enrolled consent) must not skip the evidence check."""
+        for tamper, code, halt in (
+            (None, "display_incomplete", "needs-owner"),
+            ({"display_complete_briefing_sha256": FORGED_SHA}, "integrity_error", "integrity"),
+        ):
+            with self.subTest(code=code), _env():
+                dev = self._device(2, None)
+                dev.rewrite_config(require_complete_display=True)
+                if tamper:
+                    _tamper_active_meta(dev, **tamper)
+                with contextlib.ExitStack() as stack:
+                    for name, value in (
+                        ("_is_approval_store_present", False),
+                        ("_goal_requires_local_consent", False),
+                        ("_verify_consent_enrolled_marker", None),
+                        ("_inspect_independent_witness_state", "absent"),
+                        ("_require_n1_consent_provisioned", None),
+                    ):
+                        stack.enter_context(mock.patch.object(_DV, name, return_value=value))
+                    rep = dev.doctor()
+                self.assertEqual(rep["status"], "findings", rep)
+                self.assertTrue(
+                    any(f.get("kind") == "consent_witness_error" and f.get("code") == code for f in rep["findings"]),
+                    rep["findings"],
+                )
+                self.assertEqual(rep["halt_status"], halt, rep)
+
+    def test_commit_refuses_a_tombstone_context_whose_receipt_is_not_the_generations(self) -> None:
+        """`_commit_verified_generation_locked` is self-contained: it never persists a ctx/meta receipt pair that disagrees."""
+        with _env():
+            dev = self._device(1, self.PIN)
+            rel2 = dev.release2(b"v2\n")
+            prop = self.propose(dev, rel2)
+            real = _DV._compute_v11_tombstone_context_for_vc
+
+            def forged(*a: Any, **k: Any) -> Any:
+                ctx_bytes, _sha, prior = real(*a, **k)
+                doc = json.loads(ctx_bytes)
+                doc["display_receipt_sha256"] = FORGED_SHA
+                forged_bytes = _H._TUF.jcs_bytes(doc)
+                return forged_bytes, _H._TUF.sha256_hex(forged_bytes), prior
+
+            current_before = os.readlink(dev.state / "current")
+            with mock.patch.object(_DV, "_compute_v11_tombstone_context_for_vc", forged):
+                with self.assertRaises(_DV.DeviceValidateError) as cm:
+                    _DV.accept_release(
+                        dev.state, release_source=rel2, record_bytes=_per_change_record(prop, seq=2, briefing=True), **self.kw
+                    )
+            self.assertEqual(cm.exception.code, "integrity_error", cm.exception)
+            self.assertIn("not bound to the tombstone context", str(cm.exception))
+            self.assertEqual(os.readlink(dev.state / "current"), current_before, "a refused commit switched generations")
+
+    def test_genuine_pin_accepted_generation_actuates_via_apply_user_run_and_doctor(self) -> None:
+        with _env():
+            dev = self._device(2, self.PIN)
+            self.assertEqual(dev.apply()["status"], "applied")
+            rep = dev.doctor()
+            self.assertEqual(rep["status"], "ok", rep)
+            self.assertIsNone(rep["halt_status"])
+            out = dev.root / "run-proj.json"
+            rc, report = _run_cmd(dev, out)
+            self.assertEqual((rc, report.get("status")), (0, "ok"), report)
+            self.assertTrue(os.path.lexists(out))
+
+    def test_unpinned_device_ignores_evidence_state(self) -> None:
+        with _env():
+            dev = self._device(2, None)
+            _tamper_active_meta(dev, display_complete_briefing_sha256=FORGED_SHA)
+            self.assertEqual(dev.apply()["status"], "applied")  # evidence is only demanded of a pinned device
+
+    def test_refresh_never_launders_tampered_or_missing_evidence(self) -> None:
+        with _env():
+            for label, tamper in (
+                ("forged", {"display_complete_briefing_sha256": FORGED_SHA}),
+                ("stripped", {"display_complete_briefing_sha256": None}),
+            ):
+                dev = self._device(2, self.PIN)
+                before_gen = (dev.state / "current").resolve().name
+                _tamper_active_meta(dev, **tamper)
+                ref = dev.root / "rel-refresh"
+                _H._write_v11_release_dir(
+                    ref, kr=dev.kr, version=2, host_id=_U.HOST_ID, policy_tar_bytes=dev.pol, goal_doc=dev.goal(dev.content_v1),
+                    blobs={_sha(dev._file_content(dev.content_v1, i)): dev._file_content(dev.content_v1, i) for i in range(dev.N_FILES)},
+                )
+                with self.assertRaises(_DV.DeviceValidateError, msg=label) as cm:
+                    _DV.refresh_metadata_for_device(dev.state, release_source=ref, **self.kw)
+                self.assertEqual(cm.exception.code, "integrity_error", f"{label}: {cm.exception}")
+                self.assertEqual((dev.state / "current").resolve().name, before_gen, label)
+
+    def test_valid_refresh_carries_authenticated_evidence_and_the_new_generation_still_actuates(self) -> None:
+        with _env():
+            dev = self._device(2, self.PIN)
+            ev = _active_meta(dev).display_complete_briefing_sha256
+            ref = dev.root / "rel-refresh"
+            _H._write_v11_release_dir(
+                ref, kr=dev.kr, version=2, host_id=_U.HOST_ID, policy_tar_bytes=dev.pol, goal_doc=dev.goal(dev.content_v1),
+                blobs={_sha(dev._file_content(dev.content_v1, i)): dev._file_content(dev.content_v1, i) for i in range(dev.N_FILES)},
+            )
+            out = _DV.refresh_metadata_for_device(dev.state, release_source=ref, **self.kw)
+            self.assertEqual(out["status"], "metadata_advanced", out)
+            self.assertEqual(_active_meta(dev).display_complete_briefing_sha256, ev)
+            self.assertEqual(dev.apply()["status"], "applied")  # the receipt is re-bound to the NEW generation's context
+
+    def test_refresh_of_a_pre_pin_generation_stays_unevidenced_and_still_refuses_actuation(self) -> None:
+        with _env():
+            dev = self._device(2, None)
+            dev.rewrite_config(require_complete_display=True)
+            ref = dev.root / "rel-refresh"
+            _H._write_v11_release_dir(
+                ref, kr=dev.kr, version=2, host_id=_U.HOST_ID, policy_tar_bytes=dev.pol, goal_doc=dev.goal(dev.content_v1),
+                blobs={_sha(dev._file_content(dev.content_v1, i)): dev._file_content(dev.content_v1, i) for i in range(dev.N_FILES)},
+            )
+            out = _DV.refresh_metadata_for_device(dev.state, release_source=ref, **self.kw)
+            self.assertEqual(out["status"], "metadata_advanced", out)
+            self.assertIsNone(_active_meta(dev).display_complete_briefing_sha256)
+            with self.assertRaises(_DV.DeviceValidateError) as cm:
+                dev.apply()
+            self.assertEqual(cm.exception.code, "display_incomplete")
+
+    def test_recovery_flow_new_release_under_the_pin_restores_actuation(self) -> None:
+        with _env():
+            dev = self._device(2, None)
+            dev.rewrite_config(require_complete_display=True)
+            with self.assertRaises(_DV.DeviceValidateError):
+                dev.apply()
+            # identical goal+policy: propose is a no-op, exactly as the remediation text says
+            same = dev.root / "rel-same"
+            _H._write_v11_release_dir(
+                same, kr=dev.kr, version=2, host_id=_U.HOST_ID, policy_tar_bytes=dev.pol, goal_doc=dev.goal(dev.content_v1),
+                blobs={_sha(dev._file_content(dev.content_v1, i)): dev._file_content(dev.content_v1, i) for i in range(dev.N_FILES)},
+            )
+            noop = self.propose(dev, same)
+            self.assertIn(noop["status"], ("already_applied", "metadata_refresh_only"), noop)
+            self.assertIsNone(noop.get("nonce"))
+            try:
+                dev.apply()
+            except _DV.DeviceValidateError as exc:
+                self.assertIn("identical release is a no-op", str(exc))
+            # a NEW release (changed goal) proposed and accepted under the pin records evidence
+            rel3 = dev.release2(b"v3\n")
+            prop = self.propose(dev, rel3)
+            res = _DV.accept_release(dev.state, release_source=rel3, record_bytes=_per_change_record(prop, seq=2, briefing=True), **self.kw)
+            self.assertEqual(res["decision"], "applied", res)
+            self.assertEqual(dev.apply()["status"], "applied")
+
+    def test_hold_completion_persists_the_digest_of_the_binding_the_owner_confirmed(self) -> None:
+        # R8 `hold-confirm` stored a binding over the v1-format briefing digest (no `briefing_format_version` tag); completing
+        # that hold must record THAT digest, not the freshly rendered v2 one, and the generation must still authenticate.
+        with _env(), _no_carve_out():
+            dev = self._device(32, self.PIN)
+            nonce = _enroll_grant(dev, "hold-window")
+            rel2 = dev.release2(b"v2\n")
+            hold_id = _DV.accept_release(
+                dev.state, release_source=rel2, record_bytes=_standing_application(dev, nonce, b"v2\n"), **self.kw
+            )["hold_id"]
+            shown = _DV.render_hold_briefing_for_device(dev.state, release_source=rel2, **self.kw)
+            v2_sha = shown["briefing_sha256"]
+            real_build = _DV._build_hold_display_binding
+            seen: dict[str, str] = {}
+
+            def legacy_binding(vc: Any, *, briefing_sha256: str, briefing_format_version: int = 2, include_format_version: Any = None) -> Any:
+                if briefing_format_version == 2 and include_format_version is None and not seen:
+                    diff = _DV._AE.compute_authoritative_diff(vc.prior_goal_doc, vc.goal_doc, vc.cfg.host_key)
+                    cc, _c = _DV._AE.analyze_diff_classes(
+                        diff, baseline_goal=vc.prior_goal_doc, proposed_goal=vc.goal_doc,
+                        pw_dir_resolver=_DV._default_pw_dir_resolver,
+                        extra_state_dirs=_DV._state_dir_extra_paths(dev.state, vc.cfg),
+                    )
+                    _d, v1_sha = _DV.render_change_briefing(
+                        vc, baseline_goal=vc.prior_goal_doc, diff=diff, ceremony_class=cc, briefing_format_version=1
+                    )
+                    seen["v1"] = v1_sha
+                    return real_build(vc, briefing_sha256=v1_sha, briefing_format_version=1, include_format_version=False)
+                return real_build(
+                    vc, briefing_sha256=briefing_sha256, briefing_format_version=briefing_format_version,
+                    include_format_version=include_format_version,
+                )
+
+            with mock.patch.object(_DV, "_build_hold_display_binding", legacy_binding):
+                _DV.confirm_hold_display_for_device(
+                    dev.state, release_source=rel2, briefing_sha256=v2_sha, hold_id=hold_id, now_mono=100.0, boot_epoch="boot-1", **self.kw,
+                )
+            self.assertIn("v1", seen)
+            self.assertNotEqual(seen["v1"], v2_sha)
+            done = _DV.complete_hold_for_device(
+                dev.state, release_source=rel2, hold_id=hold_id, projection_out=dev.root / "proj.json",
+                now_mono=135.0, boot_epoch="boot-1", **self.kw,
+            )
+            self.assertEqual(done["status"], "applied", done)
+            self.assertEqual(_active_meta(dev).display_complete_briefing_sha256, seen["v1"])
+            self.assertEqual(dev.apply()["status"], "applied")
+
+    def test_hold_completion_with_a_current_binding_persists_the_v2_digest(self) -> None:
+        with _env(), _no_carve_out():
+            dev = self._device(32, self.PIN)
+            nonce = _enroll_grant(dev, "hold-window")
+            rel2 = dev.release2(b"v2\n")
+            hold_id = _DV.accept_release(
+                dev.state, release_source=rel2, record_bytes=_standing_application(dev, nonce, b"v2\n"), **self.kw
+            )["hold_id"]
+            v2_sha = _DV.render_hold_briefing_for_device(dev.state, release_source=rel2, **self.kw)["briefing_sha256"]
+            _DV.confirm_hold_display_for_device(
+                dev.state, release_source=rel2, briefing_sha256=v2_sha, hold_id=hold_id, now_mono=100.0, boot_epoch="boot-1", **self.kw,
+            )
+            done = _DV.complete_hold_for_device(
+                dev.state, release_source=rel2, hold_id=hold_id, projection_out=dev.root / "proj.json",
+                now_mono=135.0, boot_epoch="boot-1", **self.kw,
+            )
+            self.assertEqual(done["status"], "applied", done)
+            self.assertEqual(_active_meta(dev).display_complete_briefing_sha256, v2_sha)
+            self.assertEqual(dev.apply()["status"], "applied")
 
 
 def _active_meta(dev: Any) -> Any:
