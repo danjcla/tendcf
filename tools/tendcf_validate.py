@@ -3188,9 +3188,12 @@ def _acquire_staging_coord_lock(
     *,
     nonblocking: bool = False,
     timeout_seconds: float = 10.0,
+    check_privileged_ancestors: bool = True,
 ) -> Iterator[bool]:
     """Short bounded coordination lock serializing staging registration and reclamation (Astra R4 M1/M2, R5 M1)."""
-    pfd = _open_owned_dir_fd(staging_root, label="staging", require_private=True)
+    pfd = _open_owned_dir_fd(
+        staging_root, label="staging", require_private=True, check_privileged_ancestors=check_privileged_ancestors
+    )
     lflags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         cfd = os.open(".coord.lock", lflags, 0o600, dir_fd=pfd)
@@ -3233,9 +3236,13 @@ def _acquire_staging_coord_lock(
         os.close(cfd)
 
 
-def _reclaim_abandoned_staging_locked(staging_root: Path, *, exclude_name: str | None = None) -> None:
+def _reclaim_abandoned_staging_locked(
+    staging_root: Path, *, exclude_name: str | None = None, check_privileged_ancestors: bool = True
+) -> None:
     """Reclaim abandoned `tendcf-apply-*` dirs while holding `_acquire_staging_coord_lock` (zero registration race)."""
-    sfd = _open_owned_dir_fd(staging_root, label="staging", require_private=True)
+    sfd = _open_owned_dir_fd(
+        staging_root, label="staging", require_private=True, check_privileged_ancestors=check_privileged_ancestors
+    )
     try:
         names = list(os.listdir(sfd))
     finally:
@@ -3292,34 +3299,72 @@ def _cleanup_abandoned_staging(
         return False
 
 
+def _pin_chmod_owned_dir_0700(path: Path, *, label: str) -> None:
+    """`chmod 0o700` a directory THIS process owns through a pinned descriptor (never a symlink-following path chmod).
+
+    Opens with `O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC`, verifies `S_ISDIR` and `st_uid == geteuid()` on the open
+    descriptor, then `fchmod`s that descriptor, so a swap of `path` for a symlink (or another owner's directory) between
+    creation and the chmod can never change another target's mode (#204 Round 6, Neon/Astra R5 HIGH-1).
+    """
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        dfd = os.open(os.fspath(path), flags)
+    except OSError as exc:
+        raise DeviceValidateError(f"REFUSED: cannot open {label} {path} without following symlinks: {exc}", code="io_error") from exc
+    try:
+        st = os.fstat(dfd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+            raise DeviceValidateError(
+                f"REFUSED: {label} {path} is not a directory owned by this process (uid={st.st_uid})",
+                code="integrity_error",
+            )
+        os.fchmod(dfd, 0o700)
+    except OSError as exc:
+        raise DeviceValidateError(f"REFUSED: cannot chmod {label} {path}: {exc}", code="io_error") from exc
+    finally:
+        os.close(dfd)
+
+
 @contextlib.contextmanager
 def _locked_staging_dir(
     staging_parent: str | None,
     *,
     timeout_seconds: float = 30.0,
     ephemeral_parent: Path | None = None,
+    check_privileged_ancestors: bool = True,
 ) -> Iterator[Path]:
-    """Reclaim abandoned staging dirs FIRST, then register a locked private `0o700` staging dir (bounded wait; Astra R5 M1)."""
+    """Reclaim abandoned staging dirs FIRST, then register a locked private `0o700` staging dir (bounded wait; Astra R5 M1).
+
+    `check_privileged_ancestors=False` is for the #204 off-state namespace only (`_offstate_staging_root`): its parent
+    (a sticky `/tmp` or a private `TMPDIR`) was already proven rename-protected by `_assert_dir_ancestry_rename_protected`
+    and the namespace itself is an euid-owned `0o700` directory verified through a descriptor, so the root-only
+    "every ancestor is non-writable" rule (which a sticky `/tmp` can never satisfy) is not applied again.
+    """
     if staging_parent is None:
         with tempfile.TemporaryDirectory(prefix="tendcf-apply-", dir=ephemeral_parent) as tmp_root:
             tmp_dir = Path(tmp_root)
-            os.chmod(os.fspath(tmp_dir), 0o700)
+            _pin_chmod_owned_dir_0700(tmp_dir, label="ephemeral staging dir")
             yield tmp_dir
         return
 
     staging_root = Path(staging_parent)
     lock_fd: int | None = None
     tmp_dir: Path | None = None
-    with _acquire_staging_coord_lock(staging_root, nonblocking=False, timeout_seconds=timeout_seconds):
+    with _acquire_staging_coord_lock(
+        staging_root,
+        nonblocking=False,
+        timeout_seconds=timeout_seconds,
+        check_privileged_ancestors=check_privileged_ancestors,
+    ):
         # Astra M2: reclaim abandoned bundles BEFORE allocating or writing the incoming bundle!
-        _reclaim_abandoned_staging_locked(staging_root)
+        _reclaim_abandoned_staging_locked(staging_root, check_privileged_ancestors=check_privileged_ancestors)
         try:
             tmp_dir = Path(tempfile.mkdtemp(prefix="tendcf-apply-", dir=staging_parent))
-            os.chmod(os.fspath(tmp_dir), 0o700)
+            _pin_chmod_owned_dir_0700(tmp_dir, label="staging dir")
             lflags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
             lock_fd = os.open(os.fspath(tmp_dir / ".active.lock"), lflags, 0o600)
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
+        except (OSError, DeviceValidateError) as exc:
             if lock_fd is not None:
                 os.close(lock_fd)
             if tmp_dir is not None:
@@ -10260,9 +10305,13 @@ def _staged_release_dir(
     """Unpack any unsigned per-host bundle BEFORE taking `<state_dir>/lock` (Fable L9 + Astra H2).
 
     `off_state=True` (#204 N6/E10, used by the four mutating entry points) stages the bundle ONCE into a private `0o700`
-    temporary directory OUTSIDE `state_dir` (`_preview_temp_parent`), exactly as `preview` does: it creates neither
-    `<state_dir>/staging/` nor its `.coord.lock`, so a refusal that is decided later under the exclusive state lock (the
-    pin was turned on, or the baseline changed, after the shared preflight) leaves no durable staging artifact behind.
+    directory in a trusted off-state namespace OUTSIDE `state_dir` (`_offstate_staging_root`: a verified, rename-protected
+    temp parent plus a squat-safe per-euid namespace). It creates neither `<state_dir>/staging/` nor its `.coord.lock`, so
+    a refusal decided later under the exclusive state lock (the pin was turned on, or the baseline changed, after the
+    shared preflight) leaves no durable artifact under `state_dir`. The namespace keeps the same active-vs-abandoned
+    lifecycle as `<state_dir>/staging/` (`.active.lock` plus bounded reclamation before each new unpack), so a crashed or
+    SIGKILLed run's unpacked bundle is reclaimed by the next run instead of lingering in `/tmp`. `preview_only` stays a
+    one-shot `TemporaryDirectory` under `_preview_temp_parent`.
     The same staged directory is then used by the preflight, the locked completeness gate and the locked verification /
     commit, so the bytes a decision is made on are the bytes that are verified and activated.
     """
@@ -10285,10 +10334,14 @@ def _staged_release_dir(
         staging_root = abs_state / "staging"
         _ensure_owned_private_dir(staging_root, mode=0o700, label="staging")
         staging_parent = os.fspath(staging_root)
+    # `off_state` stages in the trusted off-state namespace (active `.active.lock` + bounded reclamation of abandoned
+    # siblings, exactly like `<state_dir>/staging/`, but outside `state_dir`); `preview_only` stays a one-shot tempdir.
+    offstate_root = _offstate_staging_root(abs_state) if (off_state and not preview_only) else None
     with _locked_staging_dir(
-        staging_parent,
+        os.fspath(offstate_root) if offstate_root is not None else staging_parent,
         timeout_seconds=lock_timeout,
-        ephemeral_parent=_preview_temp_parent(abs_state) if ephemeral else None,
+        ephemeral_parent=_preview_temp_parent(abs_state) if (ephemeral and offstate_root is None) else None,
+        check_privileged_ancestors=offstate_root is None,
     ) as tmp_dir:
         if isinstance(release_source, bytes):
             bundle_bytes = release_source
@@ -12210,18 +12263,134 @@ def preview_release(
     return report
 
 
+_OFFSTATE_NS_PREFIX = "tendcf-offstate-v1-uid"
+_TEMP_PARENT_FALLBACKS: tuple[str, ...] = ("/tmp", "/var/tmp")
+_OFFSTATE_NS_MAX_PROBES = 8
+_DIR_NOFOLLOW_FLAGS = (
+    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+)
+
+
+def _open_verified_temp_parent(candidate: str, abs_state: Path) -> tuple[int, Path] | None:
+    """Open one candidate temp parent through a pinned descriptor and prove it is a safe place to stage; else `None`.
+
+    The candidate is accepted only when it is opened `O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC` (after `realpath`, so
+    a symlinked `TMPDIR` is followed once, deliberately, and the resolved leaf must still be a real directory), is
+    effectively writable and searchable, lies outside `abs_state`, and passes
+    `_assert_dir_ancestry_rename_protected` (every ancestor is root- or euid-owned and neither group/world-writable nor
+    renameable by a third party; on Darwin no third-party ACL allow). Under `euid == 0` `os.access` is always true, so
+    the ownership and sticky-bit rules of that check are what actually reject a user-owned `TMPDIR` kept across `sudo`,
+    a non-sticky `0o777` directory and a replaceable ancestor. Any failure returns `None` so the caller can try the
+    next candidate (the caller fails closed with `io_error` when none qualifies).
+    """
+    try:
+        parent = Path(os.path.realpath(candidate))
+    except (OSError, ValueError):
+        return None
+    state_res = Path(os.path.realpath(os.fspath(abs_state)))
+    if parent.is_relative_to(abs_state) or parent.is_relative_to(state_res):
+        return None
+    try:
+        pfd = os.open(os.fspath(parent), _DIR_NOFOLLOW_FLAGS)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISDIR(os.fstat(pfd).st_mode):
+            raise OSError(errno.ENOTDIR, "not a directory")
+        if not os.access(".", os.W_OK | os.X_OK, dir_fd=pfd):
+            raise OSError(errno.EACCES, "not writable")
+        _assert_dir_ancestry_rename_protected(pfd, label="ephemeral staging parent")
+    except (DeviceValidateError, OSError):
+        os.close(pfd)
+        return None
+    return pfd, parent
+
+
 def _preview_temp_parent(abs_state: Path) -> Path:
     # Bypass tempfile's default search. TMPDIR can point inside the state directory,
     # and gettempdir() can create a probe file while selecting a default.
     # TemporaryDirectory uses mkdtemp(0700), including under a shared parent.
-    for candidate in (os.environ.get("TMPDIR"), "/tmp", "/var/tmp"):
+    for candidate in (os.environ.get("TMPDIR"), *_TEMP_PARENT_FALLBACKS):
         if not candidate:
             continue
-        parent = Path(os.path.realpath(candidate))
-        if not parent.is_relative_to(abs_state) and parent.is_dir() and os.access(parent, os.W_OK | os.X_OK):
+        verified = _open_verified_temp_parent(candidate, abs_state)
+        if verified is not None:
+            pfd, parent = verified
+            os.close(pfd)
             return parent
     raise DeviceValidateError(
-        "REFUSED: no preview staging directory outside state_dir", code="io_error"
+        "REFUSED: no trusted preview staging directory outside state_dir "
+        "(TMPDIR, /tmp and /var/tmp must be real, rename-protected directories owned by root or this user)",
+        code="io_error",
+    )
+
+
+def _ensure_offstate_ns_in(pfd: int) -> str | None:
+    """Create or adopt the per-euid off-state namespace directly under the verified parent `pfd`; return its name.
+
+    The model is the run-staging namespace (`_RUN_STAGING_NS_PREFIX` + euid): the leaf name is predictable, so in a
+    shared sticky `/tmp` another UID could squat it. Every probe therefore opens the leaf `O_NOFOLLOW|O_DIRECTORY`
+    relative to `pfd` and requires `S_ISDIR`, `st_uid == geteuid()` and no group/other permission bits; anything else
+    (a symlink, a file, a foreign-owned or looser directory) is skipped, never adopted, never modified, and the next
+    of a bounded deterministic suffix (`-1` .. `-7`) is tried. `None` means every probe was squatted.
+    """
+    euid = os.geteuid()
+    for i in range(_OFFSTATE_NS_MAX_PROBES):
+        name = f"{_OFFSTATE_NS_PREFIX}{euid}" + (f"-{i}" if i else "")
+        created = False
+        try:
+            os.mkdir(name, 0o700, dir_fd=pfd)
+            created = True
+        except FileExistsError:
+            pass
+        except OSError:
+            continue
+        try:
+            nfd = os.open(name, _DIR_NOFOLLOW_FLAGS, dir_fd=pfd)
+        except OSError:
+            continue
+        try:
+            st = os.fstat(nfd)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != euid:
+                continue
+            if created:
+                os.fchmod(nfd, 0o700)  # we just made it; make the mode independent of the umask
+                st = os.fstat(nfd)
+            if stat.S_IMODE(st.st_mode) & 0o077:
+                continue
+            return name
+        except OSError:
+            continue
+        finally:
+            os.close(nfd)
+    return None
+
+
+def _offstate_staging_root(abs_state: Path) -> Path:
+    """Trusted, rename-protected, euid-owned `0o700` staging namespace strictly OUTSIDE `abs_state` (#204 Round 6).
+
+    Walks `TMPDIR`, `/tmp`, `/var/tmp`; the first candidate that `_open_verified_temp_parent` accepts AND in which a
+    non-squatted namespace can be established wins. Nothing under `abs_state` (nor any anchor/output parent) is
+    touched. Fails closed with `io_error` when no candidate qualifies.
+    """
+    for candidate in (os.environ.get("TMPDIR"), *_TEMP_PARENT_FALLBACKS):
+        if not candidate:
+            continue
+        verified = _open_verified_temp_parent(candidate, abs_state)
+        if verified is None:
+            continue
+        pfd, parent = verified
+        try:
+            name = _ensure_offstate_ns_in(pfd)
+        finally:
+            os.close(pfd)
+        if name is not None:
+            return parent / name
+    raise DeviceValidateError(
+        "REFUSED: no trusted off-state staging namespace outside state_dir "
+        "(TMPDIR, /tmp and /var/tmp must be real, rename-protected directories owned by root or this user, "
+        "with a usable per-user namespace)",
+        code="io_error",
     )
 
 

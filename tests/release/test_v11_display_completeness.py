@@ -2093,6 +2093,311 @@ class TestZeroWriteRefusalsRound3(_E2EBase):
                     self.assertEqual(os.listdir(out), [], name)
 
 
+class TestOffStateStagingRound6(_E2EBase):
+    """Round 6 (#204): trusted off-state staging parent selection, fd-pinned chmod, and the off-state namespace lifecycle."""
+
+    def _scratch(self) -> Path:
+        td, root = _tmp_root()
+        self.addCleanup(td.cleanup)
+        return root
+
+    def _state(self) -> Path:
+        state = self._scratch() / "state"
+        state.mkdir(mode=0o700)
+        return state
+
+    @contextlib.contextmanager
+    def _temp_env(self, tmpdir: Path | None, fallbacks: tuple[str, ...] = ()) -> Any:
+        env = {"TMPDIR": os.fspath(tmpdir)} if tmpdir is not None else {}
+        with mock.patch.dict(os.environ, env), mock.patch.object(_DV, "_TEMP_PARENT_FALLBACKS", fallbacks):
+            if tmpdir is None:
+                os.environ.pop("TMPDIR", None)
+            yield
+
+    # -- (a) / (b) / (c) parent selection ---------------------------------------------------------------------------------
+    def test_a_foreign_owned_tmpdir_is_skipped_for_the_trusted_fallback(self) -> None:
+        root = self._scratch()
+        mine = root / "tmp-a"
+        mine.mkdir(mode=0o700)
+        trusted = root / "trusted"
+        trusted.mkdir(mode=0o700)
+        state = self._state()
+        euid = os.geteuid()
+        # `mine` is owned by the real euid; pretending to be another uid makes it foreign-owned (the fallback `trusted`
+        # is foreign too, so give the fallback root's real /tmp instead when it is root-owned and sticky).
+        st = os.stat("/tmp")
+        if st.st_uid != 0 or not st.st_mode & stat.S_ISVTX:
+            self.skipTest("/tmp is not a root-owned sticky directory on this host")
+        with self._temp_env(mine, ("/tmp",)), mock.patch("os.geteuid", return_value=euid + 4242):
+            self.assertEqual(_DV._preview_temp_parent(state), Path(os.path.realpath("/tmp")))
+
+    def test_euid_zero_rejects_a_user_owned_tmpdir_kept_across_sudo(self) -> None:
+        root = self._scratch()
+        user_tmp = root / "T"
+        user_tmp.mkdir(mode=0o700)
+        st = os.stat("/tmp")
+        if st.st_uid != 0 or not st.st_mode & stat.S_ISVTX:
+            self.skipTest("/tmp is not a root-owned sticky directory on this host")
+        state = self._state()
+        with self._temp_env(user_tmp, ("/tmp",)), mock.patch("os.geteuid", return_value=0):
+            self.assertEqual(_DV._preview_temp_parent(state), Path(os.path.realpath("/tmp")))
+        # a root caller with ONLY the user-owned directory available fails closed
+        with self._temp_env(user_tmp, ()), mock.patch("os.geteuid", return_value=0):
+            with self.assertRaises(_DV.DeviceValidateError) as cm:
+                _DV._preview_temp_parent(state)
+            self.assertEqual(cm.exception.code, "io_error")
+
+    def test_non_sticky_world_writable_and_replaceable_ancestors_are_skipped_and_all_untrusted_fails_closed(self) -> None:
+        root = self._scratch()
+        state = self._state()
+        open_dir = root / "open"
+        open_dir.mkdir()
+        os.chmod(open_dir, 0o777)  # world-writable, NOT sticky: anyone could rename entries in it
+        replaceable_parent = root / "replaceable"
+        replaceable_parent.mkdir()
+        leaf = replaceable_parent / "leaf"
+        leaf.mkdir(mode=0o700)
+        os.chmod(replaceable_parent, 0o777)  # the leaf is private but its parent can be renamed over by anyone
+        for label, bad in (("0o777", open_dir), ("replaceable ancestor", leaf)):
+            with self.subTest(label):
+                with self._temp_env(bad, (os.fspath(open_dir), os.fspath(leaf))):
+                    with self.assertRaises(_DV.DeviceValidateError) as cm:
+                        _DV._preview_temp_parent(state)
+                    self.assertEqual(cm.exception.code, "io_error")
+                    with self.assertRaises(_DV.DeviceValidateError) as cm2:
+                        _DV._offstate_staging_root(state)
+                    self.assertEqual(cm2.exception.code, "io_error")
+        # the untrusted candidate is skipped (not fatal) when a trusted one follows it
+        good = root / "good"
+        good.mkdir(mode=0o700)
+        with self._temp_env(open_dir, (os.fspath(good),)):
+            self.assertEqual(_DV._preview_temp_parent(state), good.resolve())
+
+    def test_a_read_only_tmpdir_is_skipped(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root bypasses mode bits")
+        root = self._scratch()
+        state = self._state()
+        ro = root / "ro"
+        ro.mkdir()
+        os.chmod(ro, 0o500)
+        self.addCleanup(os.chmod, ro, 0o700)
+        with self._temp_env(ro, ()):
+            with self.assertRaises(_DV.DeviceValidateError) as cm:
+                _DV._preview_temp_parent(state)
+            self.assertEqual(cm.exception.code, "io_error")
+
+    def test_a_symlinked_leaf_and_a_tmpdir_inside_state_are_refused(self) -> None:
+        root = self._scratch()
+        state = self._state()
+        inside = state / "tmp"
+        inside.mkdir(mode=0o700)
+        real = root / "real"
+        real.mkdir(mode=0o700)
+        link = root / "link"
+        link.symlink_to(inside)
+        with self._temp_env(inside, ()):
+            with self.assertRaises(_DV.DeviceValidateError):
+                _DV._preview_temp_parent(state)
+        with self._temp_env(link, ()):  # a symlink resolving INTO the state dir
+            with self.assertRaises(_DV.DeviceValidateError):
+                _DV._preview_temp_parent(state)
+        link2 = root / "link2"
+        link2.symlink_to(real)
+        with self._temp_env(link2, ()):  # a symlink to a trusted private dir is followed once, deliberately
+            self.assertEqual(_DV._preview_temp_parent(state), real.resolve())
+        self.assertEqual(os.listdir(inside), [])
+
+    def test_trusted_parents_are_accepted(self) -> None:
+        root = self._scratch()
+        state = self._state()
+        own = root / "own"
+        own.mkdir(mode=0o700)
+        sticky = root / "sticky"
+        sticky.mkdir()
+        os.chmod(sticky, 0o1777)
+        for label, parent in (("own 0o700 TMPDIR", own), ("own sticky 0o1777 dir", sticky)):
+            with self.subTest(label), self._temp_env(parent, ()):
+                self.assertEqual(_DV._preview_temp_parent(state), parent.resolve())
+                ns = _DV._offstate_staging_root(state)
+                self.assertEqual(ns.parent, parent.resolve())
+                st = os.lstat(ns)
+                self.assertTrue(stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid())
+                self.assertEqual(stat.S_IMODE(st.st_mode), 0o700)
+        st = os.stat("/tmp")
+        if st.st_uid == 0 and st.st_mode & stat.S_ISVTX:
+            with self._temp_env(None, ("/tmp",)):
+                self.assertEqual(_DV._preview_temp_parent(state), Path(os.path.realpath("/tmp")))
+
+    def test_pinned_chmod_refuses_symlinks_and_foreign_owners_and_never_touches_the_target(self) -> None:
+        root = self._scratch()
+        target = root / "target"
+        target.mkdir()
+        os.chmod(target, 0o755)
+        link = root / "link"
+        link.symlink_to(target)
+        with self.assertRaises(_DV.DeviceValidateError):
+            _DV._pin_chmod_owned_dir_0700(link, label="t")
+        self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o755)
+        with mock.patch("os.geteuid", return_value=os.geteuid() + 4242):
+            with self.assertRaises(_DV.DeviceValidateError) as cm:
+                _DV._pin_chmod_owned_dir_0700(target, label="t")
+            self.assertEqual(cm.exception.code, "integrity_error")
+        self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o755)
+        _DV._pin_chmod_owned_dir_0700(target, label="t")
+        self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o700)
+        plain = root / "file"
+        plain.write_bytes(b"")
+        with self.assertRaises(_DV.DeviceValidateError):
+            _DV._pin_chmod_owned_dir_0700(plain, label="t")
+
+    # -- namespace squatting ----------------------------------------------------------------------------------------------
+    def _ns_name(self, i: int = 0) -> str:
+        return f"{_DV._OFFSTATE_NS_PREFIX}{os.geteuid()}" + (f"-{i}" if i else "")
+
+    def test_a_squatted_namespace_name_is_skipped_never_adopted_or_modified(self) -> None:
+        root = self._scratch()
+        state = self._state()
+        parent = root / "parent"
+        parent.mkdir(mode=0o700)
+        victim = root / "victim"
+        victim.mkdir(mode=0o700)  # private and euid-owned: ONLY O_NOFOLLOW stops it being adopted as the namespace
+        (parent / self._ns_name(0)).symlink_to(victim)  # symlink squat
+        (parent / self._ns_name(1)).write_bytes(b"squat")  # regular-file squat
+        loose = parent / self._ns_name(2)  # euid-owned but not private
+        loose.mkdir()
+        os.chmod(loose, 0o755)
+        foreign = parent / self._ns_name(3)  # a directory that is "owned by another uid"
+        foreign.mkdir(mode=0o700)
+        foreign_ino = os.stat(foreign).st_ino
+        real_fstat = os.fstat
+
+        def fake_fstat(fd: int) -> Any:
+            st = real_fstat(fd)
+            if st.st_ino == foreign_ino:
+                lst = list(st)
+                lst[4] = st.st_uid + 4242
+                return os.stat_result(lst)
+            return st
+
+        with self._temp_env(parent, ()), mock.patch("os.fstat", fake_fstat):
+            ns = _DV._offstate_staging_root(state)
+        self.assertEqual(ns, parent.resolve() / self._ns_name(4))
+        self.assertEqual(stat.S_IMODE(os.stat(ns).st_mode), 0o700)
+        self.assertEqual(os.listdir(victim), [])
+        self.assertEqual(stat.S_IMODE(os.stat(victim).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(loose).st_mode), 0o755)
+        self.assertEqual(os.listdir(loose), [])
+        self.assertEqual(os.listdir(foreign), [])
+        # an existing private euid-owned namespace is ADOPTED (idempotent), not re-created
+        with self._temp_env(parent, ()), mock.patch("os.fstat", fake_fstat):
+            self.assertEqual(_DV._offstate_staging_root(state), ns)
+
+    def test_every_probe_squatted_moves_to_the_next_parent_then_fails_closed(self) -> None:
+        root = self._scratch()
+        state = self._state()
+        p1, p2 = root / "p1", root / "p2"
+        p1.mkdir(mode=0o700)
+        p2.mkdir(mode=0o700)
+        for i in range(_DV._OFFSTATE_NS_MAX_PROBES):
+            (p1 / self._ns_name(i)).write_bytes(b"squat")
+        with self._temp_env(p1, (os.fspath(p2),)):
+            self.assertEqual(_DV._offstate_staging_root(state), p2.resolve() / self._ns_name(0))
+        shutil.rmtree(p2 / self._ns_name(0))
+        for i in range(_DV._OFFSTATE_NS_MAX_PROBES):
+            (p2 / self._ns_name(i)).write_bytes(b"squat")
+        with self._temp_env(p1, (os.fspath(p2),)):
+            with self.assertRaises(_DV.DeviceValidateError) as cm:
+                _DV._offstate_staging_root(state)
+            self.assertEqual(cm.exception.code, "io_error")
+
+    # -- lifecycle through the real entry points --------------------------------------------------------------------------
+    def _lifecycle_fixture(self) -> tuple[Any, Any, Path, Path]:
+        dev, calls, out = self._round4_fixture_for_lifecycle()
+        parent = dev.root / "tmpparent"
+        parent.mkdir(mode=0o700)
+        return dev, calls, out, parent
+
+    def _round4_fixture_for_lifecycle(self) -> tuple[Any, dict[str, Any], Path]:
+        return TestZeroWriteRefusalsRound3._round4_fixture(self, pin=False, bundle=True)  # type: ignore[arg-type]
+
+    _calls = TestZeroWriteRefusalsRound3._calls
+    _plant_stale_staging = TestZeroWriteRefusalsRound3._plant_stale_staging
+
+    @staticmethod
+    def _plant_off_state_dir(ns: Path, name: str, *, lock: bool = True) -> Path:
+        d = ns / name
+        d.mkdir(mode=0o700)
+        if lock:
+            (d / ".active.lock").write_bytes(b"")
+        (d / "payload").write_bytes(b"unpacked bundle bytes\n")
+        return d
+
+    def _ensure_ns(self, dev: Any, parent: Path) -> Path:
+        with self._temp_env(parent, ()):
+            return _DV._offstate_staging_root(dev.state)
+
+    def test_an_interrupted_off_state_bundle_is_reclaimed_by_the_next_run(self) -> None:
+        with _env(), _no_carve_out():
+            dev, calls, _out, parent = self._lifecycle_fixture()
+            ns = self._ensure_ns(dev, parent)
+            dead = self._plant_off_state_dir(ns, "tendcf-apply-killed")  # what SIGKILL leaves: dir + unlocked `.active.lock`
+            dead_nolock = self._plant_off_state_dir(ns, "tendcf-apply-killed-early", lock=False)
+            legacy = self._plant_stale_staging(dev)
+            with self._temp_env(parent, ()):
+                calls["propose"]()
+            self.assertFalse(os.path.lexists(dead), "the abandoned off-state bundle survived the next run")
+            self.assertFalse(os.path.lexists(dead_nolock))
+            self.assertEqual(sorted(os.listdir(ns)), [".coord.lock"], os.listdir(ns))
+            # the legacy state-side cleanup still runs after the locked gate on success
+            self.assertFalse(os.path.lexists(legacy), "legacy <state_dir>/staging/ cleanup no longer runs")
+
+    def test_a_live_off_state_candidate_is_preserved_while_an_abandoned_sibling_is_reclaimed(self) -> None:
+        with _env(), _no_carve_out():
+            dev, calls, _out, parent = self._lifecycle_fixture()
+            ns = self._ensure_ns(dev, parent)
+            live = self._plant_off_state_dir(ns, "tendcf-apply-live")
+            dead = self._plant_off_state_dir(ns, "tendcf-apply-dead")
+            fd = os.open(live / ".active.lock", os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self._temp_env(parent, ()):
+                    calls["propose"]()
+                self.assertTrue(os.path.lexists(live / "payload"), "a live concurrent off-state candidate was reclaimed")
+                self.assertFalse(os.path.lexists(dead), "the abandoned sibling was not reclaimed")
+            finally:
+                os.close(fd)
+
+    def test_off_state_run_under_a_squatted_namespace_name_succeeds_without_hijack(self) -> None:
+        with _env(), _no_carve_out():
+            dev, calls, out, parent = self._lifecycle_fixture()
+            victim = dev.root / "victim"
+            victim.mkdir(mode=0o700)
+            (parent / self._ns_name(0)).symlink_to(victim)
+            with self._temp_env(parent, ()):
+                calls["propose"]()  # must not fail and must not write through the symlink
+            self.assertEqual(os.listdir(victim), [])
+            self.assertEqual(stat.S_IMODE(os.stat(victim).st_mode), 0o700)
+            self.assertTrue(os.path.isdir(parent / self._ns_name(1)))
+            self.assertFalse(os.path.lexists(dev.state / "staging"))
+
+    def test_a_refusal_with_all_candidates_untrusted_fails_closed_before_touching_the_state_dir(self) -> None:
+        with _env(), _no_carve_out():
+            dev, calls, out, _parent = self._lifecycle_fixture()
+            open_dir = dev.root / "open"
+            open_dir.mkdir()
+            os.chmod(open_dir, 0o777)
+            before = _core_snapshot(dev.state, dev.anchor)
+            with self._temp_env(open_dir, (os.fspath(open_dir),)):
+                with self.assertRaises(_DV.DeviceValidateError) as cm:
+                    calls["propose"]()
+            self.assertEqual(cm.exception.code, "io_error")
+            self.assertEqual(os.listdir(open_dir), [])
+            after = _core_snapshot(dev.state, dev.anchor)
+            changed = sorted(k for k in set(after) | set(before) if after.get(k) != before.get(k) and k != "device:open")
+            self.assertEqual([k for k in changed if not k.startswith("device:open")], [], changed)
+
+
 def _tamper_active_meta(dev: Any, **changes: Any) -> None:
     """Rewrite the ACTIVE generation's `release-meta.json` (an out-of-band edit of device state); `None` deletes a key."""
     path = (dev.state / "current").resolve() / "release-meta.json"
