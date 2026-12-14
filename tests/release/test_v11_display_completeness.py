@@ -2116,11 +2116,11 @@ class TestOffStateStagingRound6(_E2EBase):
 
     # -- (a) / (b) / (c) parent selection ---------------------------------------------------------------------------------
     def test_a_foreign_owned_tmpdir_is_skipped_for_the_trusted_fallback(self) -> None:
+        if os.getuid() == 0:
+            self.skipTest("the fixture directory must be owned by a non-root uid to be 'foreign'")
         root = self._scratch()
         mine = root / "tmp-a"
         mine.mkdir(mode=0o700)
-        trusted = root / "trusted"
-        trusted.mkdir(mode=0o700)
         state = self._state()
         euid = os.geteuid()
         # `mine` is owned by the real euid; pretending to be another uid makes it foreign-owned (the fallback `trusted`
@@ -2132,6 +2132,8 @@ class TestOffStateStagingRound6(_E2EBase):
             self.assertEqual(_DV._preview_temp_parent(state), Path(os.path.realpath("/tmp")))
 
     def test_euid_zero_rejects_a_user_owned_tmpdir_kept_across_sudo(self) -> None:
+        if os.getuid() == 0:
+            self.skipTest("the fixture directory must be owned by a non-root uid to be untrusted under euid 0")
         root = self._scratch()
         user_tmp = root / "T"
         user_tmp.mkdir(mode=0o700)
@@ -2251,6 +2253,150 @@ class TestOffStateStagingRound6(_E2EBase):
         with self.assertRaises(_DV.DeviceValidateError):
             _DV._pin_chmod_owned_dir_0700(plain, label="t")
 
+    def test_an_intermediate_symlink_swapped_in_after_resolution_is_refused_not_followed(self) -> None:
+        """Round 7: `realpath` said `<root>/race/tmp`; an attacker then makes `race` a symlink to a trusted directory. A single
+        `open(path, O_NOFOLLOW)` follows it (only the LAST component is protected); the forward walk must refuse."""
+        root = self._scratch()
+        state = self._state()
+        target = root / "target"
+        (target / "tmp").mkdir(parents=True, mode=0o700)
+        os.chmod(target, 0o700)
+        fake_parent = root / "race" / "tmp"
+        (root / "race").symlink_to(target)  # what the swap leaves behind
+        real_realpath = os.path.realpath
+
+        def fake_realpath(path: Any, *a: Any, **k: Any) -> str:
+            if os.fspath(path) == os.fspath(fake_parent):
+                return os.fspath(fake_parent)  # resolution happened BEFORE the swap
+            return real_realpath(path, *a, **k)
+
+        self.assertTrue(os.path.isdir(fake_parent), "fixture: the path resolves through the symlink")
+        with self._temp_env(fake_parent, ()), mock.patch("os.path.realpath", fake_realpath):
+            self.assertIsNone(_DV._open_verified_temp_parent(os.fspath(fake_parent), state))
+            with self.assertRaises(_DV.DeviceValidateError):
+                _DV._preview_temp_parent(state)
+            with self.assertRaises(_DV.DeviceValidateError):
+                _DV._offstate_staging_root(state)
+        self.assertEqual(os.listdir(target / "tmp"), [], "something was created through the swapped symlink")
+        # the same layout with a real intermediate directory is accepted (the walk, not the layout, decides)
+        plain = root / "plain" / "tmp"
+        plain.mkdir(parents=True, mode=0o700)
+        os.chmod(plain.parent, 0o700)
+        with self._temp_env(plain, ()):
+            self.assertEqual(_DV._preview_temp_parent(state), plain.resolve())
+
+    # -- disjointness from every protected directory ------------------------------------------------------------------------
+    def test_a_state_dir_named_like_the_namespace_is_never_selected_or_touched(self) -> None:
+        root = self._scratch()
+        tmp = root / "T"
+        tmp.mkdir(mode=0o700)
+        state = tmp / self._ns_name(0)  # a valid private euid-owned dir whose name collides with the namespace
+        state.mkdir(mode=0o700)
+        (state / "sentinel").write_bytes(b"state\n")
+        before = _strict_snapshot(state)
+        with self._temp_env(tmp, ()):
+            ns = _DV._offstate_staging_root(state)
+        self.assertEqual(ns, tmp.resolve() / self._ns_name(1))
+        self.assertEqual(_strict_snapshot(state), before)
+        self.assertEqual(os.listdir(state), ["sentinel"])
+
+    def test_namespace_candidates_equal_to_ancestor_of_or_inside_a_protected_dir_are_skipped(self) -> None:
+        root = self._scratch()
+        state = self._state()
+        tmp = root / "T"
+        tmp.mkdir(mode=0o700)
+        out = tmp / self._ns_name(0)  # an (absent) output parent that IS the first candidate
+        inner = tmp / self._ns_name(1) / "inner"  # a protected dir INSIDE the second candidate (so the candidate is its ancestor)
+        inner.parent.mkdir(mode=0o700)
+        inner.mkdir(mode=0o700)
+        with self._temp_env(tmp, ()):
+            ns = _DV._offstate_staging_root(state, [out, inner])
+        self.assertEqual(ns, tmp.resolve() / self._ns_name(2))
+        self.assertFalse(os.path.lexists(out), "an absent protected path was created as the namespace")
+        self.assertEqual(os.listdir(inner.parent), ["inner"])
+        self.assertEqual(os.listdir(inner), [])
+
+    def test_a_temp_parent_whose_identity_matches_a_protected_dir_is_rejected_whatever_its_spelling(self) -> None:
+        root = self._scratch()
+        state = self._state()
+        tmp = root / "T"
+        sub = tmp / "sub"
+        sub.mkdir(parents=True, mode=0o700)
+        os.chmod(tmp, 0o700)
+        for label, cand in (("equal", tmp), ("inside", sub)):
+            with self.subTest(label):
+                st = os.stat(tmp)
+                self.assertIsNone(
+                    _DV._open_verified_temp_parent(os.fspath(cand), state, ([], {(st.st_dev, st.st_ino)}, set()))
+                )
+        pfd_ok = _DV._open_verified_temp_parent(os.fspath(sub), state, ([], set(), set()))
+        self.assertIsNotNone(pfd_ok)
+        os.close(pfd_ok[0])
+
+    def test_namespace_identity_match_skips_even_when_the_spelling_differs(self) -> None:
+        root = self._scratch()
+        tmp = root / "T"
+        tmp.mkdir(mode=0o700)
+        pre = tmp / self._ns_name(0)
+        pre.mkdir(mode=0o700)
+        st = os.stat(pre)
+        pfd = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, pfd)
+        self.assertEqual(_DV._ensure_offstate_ns_in(pfd, tmp, ([], {(st.st_dev, st.st_ino)}, set())), self._ns_name(1))
+        self.assertEqual(_DV._ensure_offstate_ns_in(pfd, tmp, ([], set(), {(st.st_dev, st.st_ino)})), self._ns_name(1))
+        self.assertEqual(_DV._ensure_offstate_ns_in(pfd, tmp, ([], set(), set())), self._ns_name(0))
+
+    def test_a_tmpdir_equal_to_the_anchor_or_an_output_parent_is_never_written_on_a_refusal(self) -> None:
+        with _env(), _no_carve_out():
+            dev, calls, out = self._round4_fixture_for_lifecycle(pin=True)
+            anchor_dir = dev.anchor.parent
+            for label, tmpdir in (("anchor parent", anchor_dir), ("output parent", out)):
+                with self.subTest(label):
+                    before = (_strict_snapshot(dev.state), _strict_snapshot(anchor_dir), _strict_snapshot(out))
+                    with self._temp_env(tmpdir, ()), mock.patch.object(_DV, "_TEMP_PARENT_FALLBACKS", ("/tmp",)):
+                        with self.assertRaises(_DV.DeviceValidateError) as cm:
+                            calls["accept"]()
+                    self.assertEqual(cm.exception.code, "display_incomplete", str(cm.exception))
+                    self.assertEqual((_strict_snapshot(dev.state), _strict_snapshot(anchor_dir), _strict_snapshot(out)), before)
+            # TMPDIR that is an ANCESTOR of all of them is fine: a disjoint namespace is created beside them
+            before = (_strict_snapshot(dev.state), _strict_snapshot(anchor_dir), _strict_snapshot(out))
+            with self._temp_env(dev.root, ()):
+                with self.assertRaises(_DV.DeviceValidateError) as cm:
+                    calls["accept"]()
+            self.assertEqual(cm.exception.code, "display_incomplete", str(cm.exception))
+            self.assertEqual((_strict_snapshot(dev.state), _strict_snapshot(anchor_dir), _strict_snapshot(out)), before)
+            self.assertEqual(os.listdir(dev.root / self._ns_name(0)), [".coord.lock"])
+
+    # -- adopted namespace must be exactly 0o700 and ACL-clean ---------------------------------------------------------------
+    def test_an_existing_namespace_with_a_third_party_acl_or_mode_0500_is_skipped_unmodified(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root bypasses mode bits")
+        root = self._scratch()
+        state = self._state()
+        tmp = root / "T"
+        tmp.mkdir(mode=0o700)
+        acl_ns = tmp / self._ns_name(0)
+        acl_ns.mkdir(mode=0o700)
+        acl_ino = os.stat(acl_ns).st_ino
+        ro_ns = tmp / self._ns_name(1)
+        ro_ns.mkdir(mode=0o700)
+        (ro_ns / "keep").write_bytes(b"k")
+        os.chmod(ro_ns, 0o500)
+        self.addCleanup(os.chmod, ro_ns, 0o700)
+        real_acl = _DV._assert_dir_fd_no_third_party_acl
+
+        def fake_acl(fd: int, *, label: str) -> None:
+            if label == "off-state staging namespace" and os.fstat(fd).st_ino == acl_ino:
+                raise _DV.DeviceValidateError("REFUSED: allow ACL", code="unsafe_simulate_json_path")
+            real_acl(fd, label=label)
+
+        with self._temp_env(tmp, ()), mock.patch.object(_DV, "_assert_dir_fd_no_third_party_acl", fake_acl):
+            ns = _DV._offstate_staging_root(state)
+        self.assertEqual(ns, tmp.resolve() / self._ns_name(2))
+        self.assertEqual(os.listdir(acl_ns), [])
+        self.assertEqual(stat.S_IMODE(os.stat(acl_ns).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(ro_ns).st_mode), 0o500)
+
     # -- namespace squatting ----------------------------------------------------------------------------------------------
     def _ns_name(self, i: int = 0) -> str:
         return f"{_DV._OFFSTATE_NS_PREFIX}{os.geteuid()}" + (f"-{i}" if i else "")
@@ -2318,8 +2464,8 @@ class TestOffStateStagingRound6(_E2EBase):
         parent.mkdir(mode=0o700)
         return dev, calls, out, parent
 
-    def _round4_fixture_for_lifecycle(self) -> tuple[Any, dict[str, Any], Path]:
-        return TestZeroWriteRefusalsRound3._round4_fixture(self, pin=False, bundle=True)  # type: ignore[arg-type]
+    def _round4_fixture_for_lifecycle(self, *, pin: bool = False) -> tuple[Any, dict[str, Any], Path]:
+        return TestZeroWriteRefusalsRound3._round4_fixture(self, pin=pin, bundle=True)  # type: ignore[arg-type]
 
     _calls = TestZeroWriteRefusalsRound3._calls
     _plant_stale_staging = TestZeroWriteRefusalsRound3._plant_stale_staging

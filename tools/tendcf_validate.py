@@ -10290,6 +10290,17 @@ class _VerifiedRelease:
     display_complete_briefing_sha256: str | None = None
 
 
+def _offstate_protected_parents(*paths: Path | str | None, rollback_anchor: Any | None = None) -> list[Path]:
+    """Parent directories of the caller's rollback-anchor and output paths that off-state staging must stay disjoint from."""
+    out: list[Path] = []
+    candidates: list[Any] = list(paths)
+    candidates.append(getattr(rollback_anchor, "path", None))
+    for raw in candidates:
+        if isinstance(raw, (str, os.PathLike)) and os.fspath(raw):
+            out.append(Path(os.fspath(raw)).parent)
+    return out
+
+
 @contextlib.contextmanager
 def _staged_release_dir(
     abs_state: Path,
@@ -10301,6 +10312,7 @@ def _staged_release_dir(
     preview_only: bool = False,
     bootstrap_config: DeviceConfig | None = None,
     off_state: bool = False,
+    protected_paths: Sequence[Path | str | None] = (),
 ) -> Iterator[tuple[DeviceConfig, Path, str | None]]:
     """Unpack any unsigned per-host bundle BEFORE taking `<state_dir>/lock` (Fable L9 + Astra H2).
 
@@ -10336,11 +10348,22 @@ def _staged_release_dir(
         staging_parent = os.fspath(staging_root)
     # `off_state` stages in the trusted off-state namespace (active `.active.lock` + bounded reclamation of abandoned
     # siblings, exactly like `<state_dir>/staging/`, but outside `state_dir`); `preview_only` stays a one-shot tempdir.
-    offstate_root = _offstate_staging_root(abs_state) if (off_state and not preview_only) else None
+    protected: list[Path | str | None] = []
+    if ephemeral:
+        # Every directory the off-state area must stay disjoint from: the pinned anchor locations, the configured anchor
+        # and the caller's rollback-anchor / output parents (the state directory itself is always protected).
+        protected.extend(protected_paths)
+        if cfg_pre.rollback_anchor_path:
+            protected.append(Path(cfg_pre.rollback_anchor_path).parent)
+        try:
+            protected.extend(p.parent for _src, p in _discover_pinned_anchor_paths(abs_state, cfg_pre))
+        except DeviceValidateError:
+            pass  # the locked path reports an invalid pinned anchor; it is not a staging-area concern
+    offstate_root = _offstate_staging_root(abs_state, protected) if (off_state and not preview_only) else None
     with _locked_staging_dir(
         os.fspath(offstate_root) if offstate_root is not None else staging_parent,
         timeout_seconds=lock_timeout,
-        ephemeral_parent=_preview_temp_parent(abs_state) if (ephemeral and offstate_root is None) else None,
+        ephemeral_parent=_preview_temp_parent(abs_state, protected) if (ephemeral and offstate_root is None) else None,
         check_privileged_ancestors=offstate_root is None,
     ) as tmp_dir:
         if isinstance(release_source, bytes):
@@ -12271,49 +12294,134 @@ _DIR_NOFOLLOW_FLAGS = (
 )
 
 
-def _open_verified_temp_parent(candidate: str, abs_state: Path) -> tuple[int, Path] | None:
+_ProtectedProfile = tuple[list[Path], set[tuple[int, int]], set[tuple[int, int]]]
+
+
+def _protected_profile(abs_state: Path, protected_paths: Sequence[Path | str | None] = ()) -> _ProtectedProfile:
+    """Resolved paths plus `(st_dev, st_ino)` identities of every directory the off-state path must stay disjoint from.
+
+    Returns `(paths, self_ids, ancestor_ids)`: the `realpath` of `abs_state` (both spellings) and each protected
+    directory (rollback-anchor parent, output parents), the identities of those that already exist, and the identities
+    of all their existing ancestors. Identity (not spelling) catches bind/alias paths; the path list also covers
+    directories that do not exist yet.
+    """
+    paths: list[Path] = []
+    self_ids: set[tuple[int, int]] = set()
+    ancestor_ids: set[tuple[int, int]] = set()
+    for raw in (abs_state, *protected_paths):
+        if raw is None:
+            continue
+        for spelling in {os.fspath(raw), os.path.realpath(os.fspath(raw))}:
+            path = Path(spelling)
+            if path not in paths:
+                paths.append(path)
+        rp = Path(os.path.realpath(os.fspath(raw)))
+        for i, cur in enumerate((rp, *rp.parents)):
+            try:
+                st = os.lstat(os.fspath(cur))
+            except OSError:
+                continue
+            (self_ids if i == 0 else ancestor_ids).add((st.st_dev, st.st_ino))
+    return paths, self_ids, ancestor_ids
+
+
+def _open_trusted_dir_chain(path: Path, *, label: str) -> tuple[int, list[tuple[int, int]]]:
+    """Open `path` by a forward walk from `/`, `O_DIRECTORY|O_NOFOLLOW` on EVERY component, verifying each directory.
+
+    A single `os.open(path, O_NOFOLLOW)` only refuses a symlink in the LAST component and then follows intermediate ones,
+    so a post-`realpath` swap of an ancestor could bind a verified descriptor to a different directory than the pathname
+    that is later used. This walk instead fails closed on any symlink (or non-directory) at any component and requires of
+    `/` and of every component: `S_ISDIR`; owner root or this euid; no group/other write bit unless sticky (in a sticky
+    directory only the entry's owner, the directory's owner or root may rename it, and every entry on the chain is itself
+    root/euid-owned); and on Darwin no third-party ACL allow entry. Hence no third party can replace any component of the
+    path later, so the pathname stays bound to the returned descriptor. Returns `(fd of the leaf, identities of / .. leaf)`.
+    """
+    if not path.is_absolute():
+        raise DeviceValidateError(f"REFUSED: {label} {path} must be absolute", code="io_error")
+    parts = path.parts[1:]
+    if any(seg in ("", ".", "..") for seg in parts):
+        raise DeviceValidateError(f"REFUSED: {label} {path} has a non-canonical component", code="io_error")
+    euid = os.geteuid()
+    trusted = (0, euid)
+    idents: list[tuple[int, int]] = []
+
+    def _verify(fd: int) -> None:
+        st = os.fstat(fd)
+        mode = stat.S_IMODE(st.st_mode)
+        if not stat.S_ISDIR(st.st_mode):
+            raise DeviceValidateError(f"REFUSED: component of {label} {path} is not a directory", code="io_error")
+        if st.st_uid not in trusted:
+            raise DeviceValidateError(
+                f"REFUSED: component of {label} {path} is owned by untrusted uid {st.st_uid}", code="io_error"
+            )
+        if (mode & 0o022) and not (mode & stat.S_ISVTX):
+            raise DeviceValidateError(
+                f"REFUSED: component of {label} {path} is group/world-writable without the sticky bit (0o{mode:o})",
+                code="io_error",
+            )
+        _assert_dir_fd_no_third_party_acl(fd, label=label)
+        idents.append((st.st_dev, st.st_ino))
+
+    cur = os.open("/", _DIR_NOFOLLOW_FLAGS)
+    try:
+        _verify(cur)
+        for seg in parts:
+            nxt = os.open(seg, _DIR_NOFOLLOW_FLAGS, dir_fd=cur)
+            os.close(cur)
+            cur = nxt
+            _verify(cur)
+        return cur, idents
+    except BaseException:
+        os.close(cur)
+        raise
+
+
+def _open_verified_temp_parent(
+    candidate: str, abs_state: Path, profile: _ProtectedProfile | None = None
+) -> tuple[int, Path] | None:
     """Open one candidate temp parent through a pinned descriptor and prove it is a safe place to stage; else `None`.
 
-    The candidate is accepted only when it is opened `O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC` (after `realpath`, so
-    a symlinked `TMPDIR` is followed once, deliberately, and the resolved leaf must still be a real directory), is
-    effectively writable and searchable, lies outside `abs_state`, and passes
-    `_assert_dir_ancestry_rename_protected` (every ancestor is root- or euid-owned and neither group/world-writable nor
-    renameable by a third party; on Darwin no third-party ACL allow). Under `euid == 0` `os.access` is always true, so
-    the ownership and sticky-bit rules of that check are what actually reject a user-owned `TMPDIR` kept across `sudo`,
-    a non-sticky `0o777` directory and a replaceable ancestor. Any failure returns `None` so the caller can try the
-    next candidate (the caller fails closed with `io_error` when none qualifies).
+    The candidate is resolved once with `realpath` and the resolved path is then re-walked component by component from `/`
+    (`_open_trusted_dir_chain`: `O_DIRECTORY|O_NOFOLLOW` on every component, each root/euid-owned and rename-protected),
+    so a symlink swapped into any component after the resolution fails closed instead of redirecting the returned
+    pathname. The leaf must also be effectively writable and searchable (`_assert_dir_fd_effectively_writable`: effective
+    ids where the platform supports `faccessat(AT_EACCESS)`, the owner bits for a non-root euid, so a split-credential
+    process is judged by the ids it will actually create files with), and neither equal to nor inside `abs_state` or any
+    other protected directory (by path AND `(st_dev, st_ino)` identity of every component). Under `euid == 0` the access
+    check is always true, so the ownership/sticky rules are what reject a user-owned `TMPDIR` kept across `sudo`, a
+    non-sticky `0o777` directory and a replaceable ancestor. Any failure returns `None` so the caller can try the next
+    candidate (the caller fails closed with `io_error` when none qualifies).
     """
+    paths, self_ids, _ancestor_ids = profile if profile is not None else _protected_profile(abs_state)
     try:
         parent = Path(os.path.realpath(candidate))
     except (OSError, ValueError):
         return None
-    state_res = Path(os.path.realpath(os.fspath(abs_state)))
-    if parent.is_relative_to(abs_state) or parent.is_relative_to(state_res):
+    if any(parent.is_relative_to(prot) for prot in paths):
         return None
     try:
-        pfd = os.open(os.fspath(parent), _DIR_NOFOLLOW_FLAGS)
-    except OSError:
+        pfd, idents = _open_trusted_dir_chain(parent, label="ephemeral staging parent")
+    except (DeviceValidateError, OSError):
         return None
     try:
-        if not stat.S_ISDIR(os.fstat(pfd).st_mode):
-            raise OSError(errno.ENOTDIR, "not a directory")
-        if not os.access(".", os.W_OK | os.X_OK, dir_fd=pfd):
-            raise OSError(errno.EACCES, "not writable")
-        _assert_dir_ancestry_rename_protected(pfd, label="ephemeral staging parent")
+        if any(ident in self_ids for ident in idents):
+            raise DeviceValidateError("REFUSED: staging parent is a protected directory or inside one", code="io_error")
+        _assert_dir_fd_effectively_writable(pfd, os.fstat(pfd), label="ephemeral staging parent")
     except (DeviceValidateError, OSError):
         os.close(pfd)
         return None
     return pfd, parent
 
 
-def _preview_temp_parent(abs_state: Path) -> Path:
+def _preview_temp_parent(abs_state: Path, protected_paths: Sequence[Path | str | None] = ()) -> Path:
     # Bypass tempfile's default search. TMPDIR can point inside the state directory,
     # and gettempdir() can create a probe file while selecting a default.
     # TemporaryDirectory uses mkdtemp(0700), including under a shared parent.
+    profile = _protected_profile(abs_state, protected_paths)
     for candidate in (os.environ.get("TMPDIR"), *_TEMP_PARENT_FALLBACKS):
         if not candidate:
             continue
-        verified = _open_verified_temp_parent(candidate, abs_state)
+        verified = _open_verified_temp_parent(candidate, abs_state, profile)
         if verified is not None:
             pfd, parent = verified
             os.close(pfd)
@@ -12325,18 +12433,27 @@ def _preview_temp_parent(abs_state: Path) -> Path:
     )
 
 
-def _ensure_offstate_ns_in(pfd: int) -> str | None:
+def _ensure_offstate_ns_in(pfd: int, parent: Path | None = None, profile: _ProtectedProfile | None = None) -> str | None:
     """Create or adopt the per-euid off-state namespace directly under the verified parent `pfd`; return its name.
 
     The model is the run-staging namespace (`_RUN_STAGING_NS_PREFIX` + euid): the leaf name is predictable, so in a
     shared sticky `/tmp` another UID could squat it. Every probe therefore opens the leaf `O_NOFOLLOW|O_DIRECTORY`
-    relative to `pfd` and requires `S_ISDIR`, `st_uid == geteuid()` and no group/other permission bits; anything else
-    (a symlink, a file, a foreign-owned or looser directory) is skipped, never adopted, never modified, and the next
-    of a bounded deterministic suffix (`-1` .. `-7`) is tried. `None` means every probe was squatted.
+    relative to `pfd` and requires `S_ISDIR`, `st_uid == geteuid()`, EXACT mode `0o700` and (Darwin) no third-party ACL
+    allow entry; anything else (a symlink, a file, a foreign-owned, looser or unusable-mode directory) is skipped, never
+    adopted, never modified, and the next of a bounded deterministic suffix (`-1` .. `-7`) is tried. A candidate that is
+    equal to, an ancestor of or inside a protected directory (`profile`: `abs_state`, the rollback-anchor parent, output
+    parents; by path before `mkdir`, by `(st_dev, st_ino)` after the open) is skipped too: adopting it would let the
+    coordination lock and reclamation write into, or sweep, that directory before the completeness decision. `None`
+    means every probe was unusable.
     """
     euid = os.geteuid()
+    paths, self_ids, ancestor_ids = profile if profile is not None else ([], set(), set())
     for i in range(_OFFSTATE_NS_MAX_PROBES):
         name = f"{_OFFSTATE_NS_PREFIX}{euid}" + (f"-{i}" if i else "")
+        if parent is not None:
+            cand = parent / name
+            if any(cand == prot or cand.is_relative_to(prot) or prot.is_relative_to(cand) for prot in paths):
+                continue
         created = False
         try:
             os.mkdir(name, 0o700, dir_fd=pfd)
@@ -12353,10 +12470,16 @@ def _ensure_offstate_ns_in(pfd: int) -> str | None:
             st = os.fstat(nfd)
             if not stat.S_ISDIR(st.st_mode) or st.st_uid != euid:
                 continue
+            if (st.st_dev, st.st_ino) in self_ids or (st.st_dev, st.st_ino) in ancestor_ids:
+                continue
             if created:
                 os.fchmod(nfd, 0o700)  # we just made it; make the mode independent of the umask
                 st = os.fstat(nfd)
-            if stat.S_IMODE(st.st_mode) & 0o077:
+            if stat.S_IMODE(st.st_mode) != 0o700:
+                continue
+            try:
+                _assert_dir_fd_no_third_party_acl(nfd, label="off-state staging namespace")
+            except DeviceValidateError:
                 continue
             return name
         except OSError:
@@ -12366,22 +12489,23 @@ def _ensure_offstate_ns_in(pfd: int) -> str | None:
     return None
 
 
-def _offstate_staging_root(abs_state: Path) -> Path:
-    """Trusted, rename-protected, euid-owned `0o700` staging namespace strictly OUTSIDE `abs_state` (#204 Round 6).
+def _offstate_staging_root(abs_state: Path, protected_paths: Sequence[Path | str | None] = ()) -> Path:
+    """Trusted, rename-protected, euid-owned `0o700` staging namespace strictly OUTSIDE `abs_state` (#204 Round 6/7).
 
     Walks `TMPDIR`, `/tmp`, `/var/tmp`; the first candidate that `_open_verified_temp_parent` accepts AND in which a
-    non-squatted namespace can be established wins. Nothing under `abs_state` (nor any anchor/output parent) is
-    touched. Fails closed with `io_error` when no candidate qualifies.
+    non-squatted, disjoint namespace can be established wins. Nothing under `abs_state` (nor the rollback-anchor parent
+    or any output parent in `protected_paths`) is touched. Fails closed with `io_error` when no candidate qualifies.
     """
+    profile = _protected_profile(abs_state, protected_paths)
     for candidate in (os.environ.get("TMPDIR"), *_TEMP_PARENT_FALLBACKS):
         if not candidate:
             continue
-        verified = _open_verified_temp_parent(candidate, abs_state)
+        verified = _open_verified_temp_parent(candidate, abs_state, profile)
         if verified is None:
             continue
         pfd, parent = verified
         try:
-            name = _ensure_offstate_ns_in(pfd)
+            name = _ensure_offstate_ns_in(pfd, parent, profile)
         finally:
             os.close(pfd)
         if name is not None:
@@ -12479,6 +12603,7 @@ def _propose_or_preview_release(
         preview_only=preview_only,
         bootstrap_config=bootstrap_config,
         off_state=True,
+        protected_paths=_offstate_protected_parents(rollback_anchor_path, rollback_anchor=rollback_anchor),
     ) as (cfg_pre, release_dir, exclude_name):
         if not preview_only and bootstrap_config is None:
             # N6/E10 (#204): decide display completeness read-only on the single staged candidate BEFORE the exclusive state lock.
@@ -12885,6 +13010,7 @@ def accept_release(
         read_only=True,
         lock_timeout=lock_timeout,
         off_state=True,
+        protected_paths=_offstate_protected_parents(rollback_anchor_path, projection_out, policy_symlink, rollback_anchor=rollback_anchor),
     ) as (cfg_pre, release_dir, exclude_name):
         _pinned_display_preflight_readonly(
             abs_state,
@@ -13658,6 +13784,7 @@ def confirm_hold_display_for_device(
         read_only=True,
         lock_timeout=lock_timeout,
         off_state=True,
+        protected_paths=_offstate_protected_parents(rollback_anchor_path, rollback_anchor=rollback_anchor),
     ) as (cfg_pre, release_dir, exclude_name):
         _pinned_display_preflight_readonly(
             abs_state,
@@ -13804,6 +13931,7 @@ def complete_hold_for_device(
         read_only=True,
         lock_timeout=lock_timeout,
         off_state=True,
+        protected_paths=_offstate_protected_parents(rollback_anchor_path, projection_out, policy_symlink, rollback_anchor=rollback_anchor),
     ) as (cfg_pre, release_dir, exclude_name):
         _pinned_display_preflight_readonly(
             abs_state,
