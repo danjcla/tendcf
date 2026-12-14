@@ -24,6 +24,7 @@ Implements:
 from __future__ import annotations
 
 from bisect import bisect_right
+import dataclasses
 import pwd
 import re
 import sys
@@ -1496,3 +1497,145 @@ def validate_v11_goal_structure(goal_file: Any) -> list[tuple[str, str]]:
                 errors.append(("ancestor_overlap", f"managed path {apath!r} ({ad}/{ak}) is a proper ancestor of {mpath!r} ({dom_m}/{kind_m})"))
 
     return errors
+
+
+# ---------------------------------------------------------------------------
+# Display completeness (frdminc/tendcf#204; plan N6 / E10)
+# ---------------------------------------------------------------------------
+#
+# One canonical, typed verdict on whether a Step 9 briefing shows the owner EVERYTHING that a signature over its
+# `briefing_sha256` would authorize. The trusted renderer (`tendcf_validate.render_change_briefing` plus
+# `v11_device_stage4.render_v11_briefing_annotations`) builds it from every display budget (hunk cap, initial-entry cap,
+# coverage lines, re-adoption budgets, per-file / per-tree diff caps, binary / oversized / digest-only content), and the
+# device validator reads the SAME object when it independently re-renders the briefing from the verified release and
+# baseline. No caller-supplied or pre-rendered flag is ever consulted, so a briefing whose hash matches but whose display
+# was abbreviated still refuses on a device that pins `require_complete_display`.
+
+DISPLAY_GAP_SCOPES = frozenset({"hunks", "initial", "coverage", "readoption", "file", "tree"})
+
+# Typed reason codes; each names the budget that was exceeded or the input that could not be rendered.
+GAP_ENTRY_CAP = "entry_cap_exceeded"  # 32 hunks (scope hunks), 64 initial entries (initial), 32 coverage lines (coverage)
+GAP_ENTRY_NON_RENDERABLE = "entry_non_renderable"  # a hunk / coverage / initial structure that could not be listed
+GAP_READOPTION_OMITTED = "readoption_omitted"  # changed entries beyond the 64-entry / 32 KiB re-adoption budget
+GAP_READOPTION_TRUNCATED = "readoption_truncated"  # a re-adoption value exceeded the 512-character bound
+GAP_DIFF_LINES_CAP = "diff_lines_cap"  # a file diff cut at 200 lines
+GAP_DIFF_BYTES_CAP = "diff_bytes_cap"  # a file diff cut at 16 KiB
+GAP_DIFF_BUDGET_EXHAUSTED = "diff_budget_exhausted"  # the 128 KiB total diff budget truncated or omitted a diff
+GAP_CONTENT_BINARY = "content_binary"  # non-UTF-8 content: digest only
+GAP_CONTENT_OVERSIZED = "content_oversized"  # content over the diff input bound: digest only
+GAP_CONTENT_DIGEST_ONLY = "content_digest_only"  # unequal content that produced no renderable diff lines
+
+DISPLAY_GAP_CODES = frozenset(
+    {
+        GAP_ENTRY_CAP,
+        GAP_ENTRY_NON_RENDERABLE,
+        GAP_READOPTION_OMITTED,
+        GAP_READOPTION_TRUNCATED,
+        GAP_DIFF_LINES_CAP,
+        GAP_DIFF_BYTES_CAP,
+        GAP_DIFF_BUDGET_EXHAUSTED,
+        GAP_CONTENT_BINARY,
+        GAP_CONTENT_OVERSIZED,
+        GAP_CONTENT_DIGEST_ONLY,
+    }
+)
+# Codes meaning "shown, but cut short or left out by a budget" (the legacy `briefing_truncated` notion); the remaining
+# codes mean "not renderable as text". Both make the display incomplete.
+DISPLAY_GAP_TRUNCATION_CODES = frozenset(
+    {
+        GAP_ENTRY_CAP,
+        GAP_READOPTION_OMITTED,
+        GAP_READOPTION_TRUNCATED,
+        GAP_DIFF_LINES_CAP,
+        GAP_DIFF_BYTES_CAP,
+        GAP_DIFF_BUDGET_EXHAUSTED,
+    }
+)
+DISPLAY_GAP_MAX_COUNT = 2**31
+
+
+class DisplayCompletenessError(ValueError):
+    """Raised for a malformed `DisplayCompleteness` document or gap (fail closed; never treated as complete)."""
+
+
+@dataclasses.dataclass(frozen=True)
+class DisplayGap:
+    code: str
+    scope: str
+    count: int
+
+    def __post_init__(self) -> None:
+        if self.code not in DISPLAY_GAP_CODES:
+            raise DisplayCompletenessError(f"unknown display gap code {self.code!r}")
+        if self.scope not in DISPLAY_GAP_SCOPES:
+            raise DisplayCompletenessError(f"unknown display gap scope {self.scope!r}")
+        if not _is_exact_int(self.count) or not (1 <= self.count <= DISPLAY_GAP_MAX_COUNT):
+            raise DisplayCompletenessError(f"display gap count must be an integer in [1, {DISPLAY_GAP_MAX_COUNT}]")
+
+    def to_doc(self) -> dict[str, Any]:
+        return {"code": self.code, "count": self.count, "scope": self.scope}
+
+
+@dataclasses.dataclass(frozen=True)
+class DisplayCompleteness:
+    """Canonical display-completeness verdict: complete iff there is no gap. `gaps` is sorted and unique per (code, scope)."""
+
+    gaps: tuple[DisplayGap, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.gaps, tuple) or not all(isinstance(g, DisplayGap) for g in self.gaps):
+            raise DisplayCompletenessError("gaps must be a tuple of DisplayGap")
+        keys = [(g.code, g.scope) for g in self.gaps]
+        if keys != sorted(set(keys)):
+            raise DisplayCompletenessError("gaps must be sorted and unique per (code, scope); build with of()")
+
+    @classmethod
+    def of(cls, gaps: Any = ()) -> "DisplayCompleteness":
+        """Aggregate `(code, scope, count)` triples or `DisplayGap`s into canonical form.
+
+        Duplicate `(code, scope)` pairs are summed (capped at `DISPLAY_GAP_MAX_COUNT`). A zero, negative, non-integer or
+        out-of-range count is NOT dropped: `DisplayGap` raises `DisplayCompletenessError` (fail closed).
+        """
+        totals: dict[tuple[str, str], int] = {}
+        for item in gaps:
+            gap = item if isinstance(item, DisplayGap) else DisplayGap(*item)
+            totals[(gap.code, gap.scope)] = totals.get((gap.code, gap.scope), 0) + gap.count
+        return cls(tuple(DisplayGap(c, s, min(n, DISPLAY_GAP_MAX_COUNT)) for (c, s), n in sorted(totals.items())))
+
+    def merged(self, *others: "DisplayCompleteness") -> "DisplayCompleteness":
+        return DisplayCompleteness.of([g for part in (self, *others) for g in part.gaps])
+
+    @property
+    def complete(self) -> bool:
+        return not self.gaps
+
+    @property
+    def truncated(self) -> bool:
+        """True iff any gap is a budget truncation / omission (the legacy `briefing_truncated` notion)."""
+        return any(g.code in DISPLAY_GAP_TRUNCATION_CODES for g in self.gaps)
+
+    def reason_codes(self) -> tuple[str, ...]:
+        return tuple(f"{g.scope}:{g.code}" for g in self.gaps)
+
+    def to_doc(self) -> dict[str, Any]:
+        return {"complete": self.complete, "reasons": [g.to_doc() for g in self.gaps]}
+
+    @classmethod
+    def from_doc(cls, doc: Any) -> "DisplayCompleteness":
+        """Strictly parse `to_doc()` output; any deviation (extra key, unknown code, `complete` disagreeing) raises."""
+        if not isinstance(doc, dict) or set(doc.keys()) != {"complete", "reasons"}:
+            raise DisplayCompletenessError("display_completeness must be an object with exactly complete, reasons")
+        reasons = doc["reasons"]
+        if type(doc["complete"]) is not bool:
+            raise DisplayCompletenessError("display_completeness.complete must be a JSON boolean")
+        if not isinstance(reasons, list):
+            raise DisplayCompletenessError("display_completeness.reasons must be a list")
+        gaps: list[DisplayGap] = []
+        for r in reasons:
+            if not isinstance(r, dict) or set(r.keys()) != {"code", "count", "scope"}:
+                raise DisplayCompletenessError("display_completeness reason must have exactly code, count, scope")
+            gaps.append(DisplayGap(r["code"], r["scope"], r["count"]))
+        out = cls(tuple(gaps))
+        if out.to_doc() != doc:
+            raise DisplayCompletenessError("display_completeness document is not canonical or `complete` disagrees")
+        return out

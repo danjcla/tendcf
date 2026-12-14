@@ -1767,7 +1767,8 @@ def stage_v11_release_content(
 # ---------------------------------------------------------------------------
 
 
-def _decode_utf8_lines_keepends(data: bytes) -> list[str] | None:
+def _decode_utf8_line_pairs(data: bytes) -> list[tuple[str, str]] | None:
+    """Decode `data` into `(raw_line, rendered_line)` pairs, or `None` for binary/non-UTF-8 input."""
     if b"\x00" in data:
         return None
     try:
@@ -1776,31 +1777,60 @@ def _decode_utf8_lines_keepends(data: bytes) -> list[str] | None:
         return None
     # M4: Preserve line endings (LF vs CRLF vs missing trailing newline)!
     raw_lines = text.splitlines(keepends=True)
-    out: list[str] = []
+    out: list[tuple[str, str]] = []
     for ln in raw_lines:
         if ln.endswith("\r\n"):
-            out.append(ln[:-2] + "<CRLF>\n")
+            out.append((ln, ln[:-2] + "<CRLF>\n"))
         elif ln.endswith("\r"):
-            out.append(ln[:-1] + "<CR>\n")
+            out.append((ln, ln[:-1] + "<CR>\n"))
         elif ln.endswith("\n"):
-            out.append(ln)
+            out.append((ln, ln))
         else:
-            out.append(ln + "\n\\ No newline at end of file\n")
+            out.append((ln, ln + "\n\\ No newline at end of file\n"))
     return out
 
 
-def _format_unified_diff_bounded(
+def _decode_utf8_lines_keepends(data: bytes) -> list[str] | None:
+    pairs = _decode_utf8_line_pairs(data)
+    return None if pairs is None else [rendered for _raw, rendered in pairs]
+
+
+def _rendered_lines_collide(*pair_lists: Sequence[tuple[str, str]]) -> bool:
+    """True when two RAW-distinct lines render to the SAME text (the line-ending markers are not injective: a real CRLF line
+    and a literal `<CRLF>` line render identically), so a unified diff could silently treat a changed line as unchanged."""
+    seen: dict[str, str] = {}
+    for pairs in pair_lists:
+        for raw, rendered in pairs:
+            prior = seen.setdefault(rendered, raw)
+            if prior != raw:
+                return True
+    return False
+
+
+def _format_unified_diff_bounded_ex(
     old_bytes: bytes | None,
     new_bytes: bytes | None,
     *,
     label: str,
     budget_remaining: int,
-) -> tuple[str, int, bool]:
-    """Render deterministic bounded unified UTF-8 diff preserving line endings, returning `(text, used_bytes, was_truncated)` (M4/M5/M6)."""
+) -> tuple[str, int, str | None]:
+    """Render deterministic bounded unified UTF-8 diff preserving line endings, returning `(text, used_bytes, gap_code)` (M4/M5/M6).
+
+    `gap_code` is `None` when the diff is shown completely; otherwise the canonical `v11_contract` display-gap code naming
+    why it is not (#204 N6/E10): `diff_lines_cap` (200 lines), `diff_bytes_cap` (16 KiB), `diff_budget_exhausted` (the
+    shared 128 KiB budget, including a diff that could not be shown at all), `content_oversized`, `content_binary`,
+    or `content_digest_only`. An empty `text` with a non-`None` gap means the diff was omitted entirely.
+    """
     if old_bytes == new_bytes:
-        return "", 0, False
+        return "", 0, None
     if budget_remaining <= 0:
-        return "", 0, True
+        return "", 0, _V11C.GAP_DIFF_BUDGET_EXHAUSTED
+    # Which limit binds when the per-file byte cap `cap` is reached: the shared budget only if it is the smaller one.
+    cap_gap = (
+        _V11C.GAP_DIFF_BYTES_CAP
+        if MAX_DIFF_BYTES_PER_FILE <= budget_remaining
+        else _V11C.GAP_DIFF_BUDGET_EXHAUSTED
+    )
 
     o_len = len(old_bytes) if old_bytes is not None else 0
     n_len = len(new_bytes) if new_bytes is not None else 0
@@ -1810,21 +1840,27 @@ def _format_unified_diff_bounded(
         msg = f"large-file {label}: {o_desc} -> {n_desc}"
         raw_m = msg.encode("utf-8")
         if len(raw_m) > budget_remaining:
-            return "", 0, True
-        return msg, len(raw_m), False
+            return "", 0, _V11C.GAP_DIFF_BUDGET_EXHAUSTED
+        return msg, len(raw_m), _V11C.GAP_CONTENT_OVERSIZED
 
-    old_lines = _decode_utf8_lines_keepends(old_bytes) if old_bytes is not None else []
-    new_lines = _decode_utf8_lines_keepends(new_bytes) if new_bytes is not None else []
+    old_pairs = _decode_utf8_line_pairs(old_bytes) if old_bytes is not None else []
+    new_pairs = _decode_utf8_line_pairs(new_bytes) if new_bytes is not None else []
+    old_lines = None if old_pairs is None else [rendered for _raw, rendered in old_pairs]
+    new_lines = None if new_pairs is None else [rendered for _raw, rendered in new_pairs]
     if (old_bytes is not None and old_lines is None) or (new_bytes is not None and new_lines is None):
         o_desc = f"{o_len}B sha256:{hashlib.sha256(old_bytes).hexdigest()[:12]}" if old_bytes is not None else "absent"
         n_desc = f"{n_len}B sha256:{hashlib.sha256(new_bytes).hexdigest()[:12]}" if new_bytes is not None else "absent"
         msg = f"binary {label}: {o_desc} -> {n_desc}"
         raw_m = msg.encode("utf-8")
         if len(raw_m) > budget_remaining:
-            return "", 0, True
-        return msg, len(raw_m), False
+            return "", 0, _V11C.GAP_DIFF_BUDGET_EXHAUSTED
+        return msg, len(raw_m), _V11C.GAP_CONTENT_BINARY
 
     assert old_lines is not None and new_lines is not None
+    assert old_pairs is not None and new_pairs is not None
+    # A raw-distinct pair that renders identically can sit inside an `equal` diff block and be silently shown as unchanged
+    # even when OTHER lines differ and the diff is non-empty: never report such a diff as complete.
+    collision = _rendered_lines_collide(old_pairs, new_pairs)
     cap = min(MAX_DIFF_BYTES_PER_FILE, budget_remaining)
     trunc_suffix = "\n... <diff truncated>"
     trunc_bytes = len(trunc_suffix.encode("utf-8"))
@@ -1832,7 +1868,7 @@ def _format_unified_diff_bounded(
     # M5: Stream from difflib.unified_diff generator incrementally instead of materializing full list!
     collected: list[str] = []
     used_bytes = 0
-    truncated = False
+    truncated: str | None = None
     diff_iter = difflib.unified_diff(
         old_lines,
         new_lines,
@@ -1843,11 +1879,11 @@ def _format_unified_diff_bounded(
     for idx, line in enumerate(diff_iter):
         clean_line = line.rstrip("\n")
         if idx >= MAX_DIFF_LINES_PER_FILE:
-            truncated = True
+            truncated = _V11C.GAP_DIFF_LINES_CAP
             break
         piece = (("\n" if collected else "") + clean_line).encode("utf-8")
         if used_bytes + len(piece) > cap:
-            truncated = True
+            truncated = cap_gap
             break
         collected.append(clean_line)
         used_bytes += len(piece)
@@ -1859,8 +1895,14 @@ def _format_unified_diff_bounded(
         msg = f"changed {label}: {o_desc} -> {n_desc}"
         raw_m = msg.encode("utf-8")
         if len(raw_m) > cap:
-            return "", 0, True
-        return msg, len(raw_m), truncated
+            return "", 0, cap_gap
+        if truncated is None and (
+            (old_bytes is None and new_bytes == b"") or (old_bytes == b"" and new_bytes is None)
+        ):
+            # Adding or removing a zero-byte file: the message states 100% of the change (there are no bytes to show), so
+            # it is a complete display. Non-empty inputs whose rendered lines merely collide stay `content_digest_only`.
+            return msg, len(raw_m), None
+        return msg, len(raw_m), (truncated or _V11C.GAP_CONTENT_DIGEST_ONLY)
 
     rendered = "\n".join(collected)
     if truncated:
@@ -1869,7 +1911,21 @@ def _format_unified_diff_bounded(
         if len(rendered.encode("utf-8")) + trunc_bytes <= cap:
             rendered = (rendered + trunc_suffix) if rendered else trunc_suffix.lstrip("\n")
     raw_out = rendered.encode("utf-8")
-    return rendered, len(raw_out), truncated
+    return rendered, len(raw_out), truncated or (_V11C.GAP_CONTENT_DIGEST_ONLY if collision else None)
+
+
+def _format_unified_diff_bounded(
+    old_bytes: bytes | None,
+    new_bytes: bytes | None,
+    *,
+    label: str,
+    budget_remaining: int,
+) -> tuple[str, int, bool]:
+    """Legacy `(text, used_bytes, was_truncated)` view of `_format_unified_diff_bounded_ex` (binary/oversized stay `False`)."""
+    text, used, gap = _format_unified_diff_bounded_ex(
+        old_bytes, new_bytes, label=label, budget_remaining=budget_remaining
+    )
+    return text, used, gap in _V11C.DISPLAY_GAP_TRUNCATION_CODES
 
 
 def _load_retained_blob(state_dir: Path, bsha: str, quarantined: QuarantinedV11Release | None) -> bytes | None:
@@ -2022,6 +2078,45 @@ def _extract_declared_dest_norm_keys(goal_doc: Mapping[str, Any] | None) -> set[
     return out
 
 
+def _hunk_side_is_renderable(side: Any, scope: str) -> bool:
+    """A hunk side is a Mapping entry with an explicit, contract-valid `state`.
+
+    `v11_contract.validate_goal_entries`: a `file` entry is `present` or `absent` (tombstone); an `artifact-tree` entry is
+    only ever `present`. A `present` side must name a real `sha256` (file: `content.blob.sha256`; tree: `sha256`). A missing
+    or unrecognized `state` (`{}`, `{"state": "bogus"}`) is non-renderable: it would otherwise derive no digest and read as
+    "unchanged".
+    """
+    if not isinstance(side, Mapping):
+        return False
+    state = side.get("state")
+    if state == "absent":
+        return scope == "file"
+    if state != "present":
+        return False
+    if scope == "file":
+        content = side.get("content")
+        blob = content.get("blob") if isinstance(content, Mapping) else None
+        sha = blob.get("sha256") if isinstance(blob, Mapping) else None
+    else:
+        sha = side.get("sha256")
+    return isinstance(sha, str) and bool(sha)
+
+
+def _hunk_leaf_is_renderable(hunk: Any, scope: str) -> bool:
+    """One authoritative-diff leaf: `{"new": e}` (add), `{"old": e}` (remove) or `{"old": e1, "new": e2}` (change).
+
+    An absent side is the ABSENT KEY (explicit `None` is also tolerated for the other side of an add/remove), but at least
+    one side must be a real entry and every supplied non-`None` side must be a well-formed entry; anything else (`{}`,
+    `{"old": None}`, `{"new": "bad"}`, `{"old": None, "new": None}`) is non-renderable and can never read as "unchanged".
+    """
+    if not isinstance(hunk, Mapping) or not ("old" in hunk or "new" in hunk):
+        return False
+    sides = [hunk[k] for k in ("old", "new") if k in hunk]
+    if all(s is None for s in sides):
+        return False
+    return all(s is None or _hunk_side_is_renderable(s, scope) for s in sides)
+
+
 def render_v11_briefing_annotations(
     state_dir: Path,
     *,
@@ -2030,8 +2125,16 @@ def render_v11_briefing_annotations(
     diff: Mapping[str, Any] | None,
     quarantined: QuarantinedV11Release | None = None,
     ledger_rows: Sequence["ManagedLinkRow"] | None = None,
+    extra_display_gaps: Sequence[tuple[str, str, int]] = (),
 ) -> tuple[dict[str, Any], list[str]]:
-    """Render deterministic O-1/G-2 unified UTF-8 diffs, G-4 `dev_path` labels, and D5 sweep notices."""
+    """Render deterministic O-1/G-2 unified UTF-8 diffs, G-4 `dev_path` labels, and D5 sweep notices.
+
+    Also builds the ONE canonical display-completeness verdict (`v11_contract.DisplayCompleteness`, #204 N6/E10): every
+    file / tree omission, truncation (200 lines, 16 KiB per file, 128 KiB total) and non-renderable (binary, oversized,
+    digest-only) input found here, merged with `extra_display_gaps` that the trusted briefing renderer collected for its
+    own budgets (hunk cap, initial-entry cap, coverage lines, re-adoption). It is returned as
+    `annotations["display_completeness"]`; `briefing_truncated` is derived from it, never computed separately.
+    """
     budget = MAX_BRIEFING_TOTAL_DIFF_BYTES
     file_diffs: dict[str, str] = {}
     tree_diffs: dict[str, dict[str, str]] = {}
@@ -2044,33 +2147,78 @@ def render_v11_briefing_annotations(
     file_displayed = 0
     file_omitted = 0
     file_partial_truncated = 0
+    display_gaps: list[tuple[str, str, int]] = [tuple(g) for g in extra_display_gaps]  # type: ignore[misc]
 
     prop_domains = proposed_goal.get("domains") or {}
     file_targets: list[tuple[str, str, Mapping[str, Any] | None, Mapping[str, Any] | None]] = []
     tree_targets: list[tuple[str, str, Mapping[str, Any] | None, Mapping[str, Any] | None]] = []
 
-    has_diff_hunks = diff is not None and isinstance(diff.get("hunks"), Mapping) and bool(diff.get("hunks"))
-    if has_diff_hunks:
-        assert diff is not None
-        for dom_name in sorted(diff["hunks"].keys()):
-            kinds = diff["hunks"][dom_name]
-            if not isinstance(kinds, Mapping):
-                continue
-            for fpath, hunk in sorted((kinds.get("file") or {}).items()):
-                if isinstance(hunk, Mapping):
-                    file_targets.append((dom_name, fpath, hunk.get("old"), hunk.get("new")))
-            for tid, hunk in sorted((kinds.get("artifact-tree") or {}).items()):
-                if isinstance(hunk, Mapping):
-                    tree_targets.append((dom_name, tid, hunk.get("old"), hunk.get("new")))
-    else:
-        for dom_name in sorted(prop_domains.keys()):
+    def _inventory_all(
+        base_doc: Mapping[str, Any] | None,
+    ) -> None:
+        """Queue every non-`device-trust` `file` / `artifact-tree` entry of the union of `base_doc` and the proposed goal.
+
+        With `base_doc=None` every proposed entry is new (`old=None`). With a baseline, entries are PAIRED so that an added,
+        modified or removed entry is rendered while an unchanged retained one (`old_sha == new_sha`) is skipped.
+        """
+        base_domains = (base_doc or {}).get("domains") if base_doc is not None else None
+        base_domains = base_domains if isinstance(base_domains, Mapping) else {}
+        for dom_name in sorted(set(prop_domains.keys()) | set(base_domains.keys())):
             if dom_name == "device-trust":
                 continue
-            entries = (prop_domains[dom_name] or {}).get("entries") or {}
-            for fpath, fbody in sorted((entries.get("file") or {}).items()):
-                file_targets.append((dom_name, fpath, None, fbody))
-            for tid, tbody in sorted((entries.get("artifact-tree") or {}).items()):
-                tree_targets.append((dom_name, tid, None, tbody))
+            for bucket_name, target_list in (("file", file_targets), ("artifact-tree", tree_targets)):
+                new_bucket = _entries_bucket(prop_domains.get(dom_name), bucket_name)
+                old_bucket = _entries_bucket(base_domains.get(dom_name), bucket_name)
+                for ident in sorted(set(new_bucket.keys()) | set(old_bucket.keys())):
+                    target_list.append((dom_name, ident, old_bucket.get(ident), new_bucket.get(ident)))
+
+    def _entries_bucket(dom: Any, bucket_name: str) -> Mapping[str, Any]:
+        entries = dom.get("entries") if isinstance(dom, Mapping) else None
+        bucket = entries.get(bucket_name) if isinstance(entries, Mapping) else None
+        return bucket if isinstance(bucket, Mapping) else {}
+
+    baseline_sv = baseline_goal.get("schema_version") if baseline_goal is not None else None
+    if diff is not None and "hunks" in diff:
+        # 1. Same-version update: the authoritative diff carries per-entry hunks (an empty mapping is zero entry hunks).
+        hunks = diff["hunks"]
+        if not isinstance(hunks, Mapping):
+            display_gaps.append((_V11C.GAP_ENTRY_NON_RENDERABLE, "hunks", 1))  # a PRESENT malformed `hunks` is never "no change"
+            hunks = {}
+        for dom_name in sorted(hunks.keys()):
+            kinds = hunks[dom_name]
+            if not isinstance(kinds, Mapping):
+                display_gaps.append((_V11C.GAP_ENTRY_NON_RENDERABLE, "hunks", 1))
+                continue
+            for bucket_name, gap_scope, target_list in (
+                ("file", "file", file_targets),
+                ("artifact-tree", "tree", tree_targets),
+            ):
+                if bucket_name not in kinds:
+                    continue  # an ABSENT bucket key is "no hunks of this kind"; a PRESENT null/non-Mapping bucket is malformed
+                bucket = kinds[bucket_name]
+                if not isinstance(bucket, Mapping):
+                    display_gaps.append((_V11C.GAP_ENTRY_NON_RENDERABLE, gap_scope, 1))
+                    continue
+                for ident, hunk in sorted(bucket.items()):
+                    if _hunk_leaf_is_renderable(hunk, gap_scope):
+                        target_list.append((dom_name, ident, hunk.get("old"), hunk.get("new")))
+                    else:
+                        display_gaps.append((_V11C.GAP_ENTRY_NON_RENDERABLE, gap_scope, 1))
+    elif baseline_goal is None:
+        # 2. FIRST ADOPTION (no baseline): every proposed entry is new, so inventory them all.
+        _inventory_all(None)
+    elif diff is not None and "version_bump" in diff:
+        # 3. SCHEMA MIGRATION: `compute_authoritative_diff` deliberately omits `hunks` on a `version_bump` (the diff carries
+        # neither hunks nor coverage changes), so the entry changes must be derived here from the goals themselves.
+        if isinstance(baseline_sv, int) and not isinstance(baseline_sv, bool) and baseline_sv >= 11:
+            # v11 -> v12+: the baseline already holds v11 entries; pair them so an unchanged retained binary never blocks a
+            # pure schema bump while an added / modified / removed entry is still rendered and counted.
+            _inventory_all(baseline_goal)
+        else:
+            # v9 -> v11 re-adoption: none of the baseline's entries was ever displayed under v11, so inventory ALL of the
+            # proposed entries as new (`old=None`), exactly as first adoption does.
+            _inventory_all(None)
+    # 4. Same-version update with no `hunks` key (coverage-only): no entry changed, so nothing is re-inventoried.
 
     for dom_name, fpath, old_e, new_e in file_targets:
         old_sha = (
@@ -2102,20 +2250,24 @@ def render_v11_briefing_annotations(
                     f"verified proposed blob {new_sha} for {dom_name}/{fpath} is unavailable for briefing",
                     code="briefing_content_unavailable",
                 )
-        rendered, used, was_trunc = _format_unified_diff_bounded(
+        rendered, used, gap_code = _format_unified_diff_bounded_ex(
             old_bytes, new_bytes, label=fpath, budget_remaining=budget
         )
+        was_trunc = gap_code in _V11C.DISPLAY_GAP_TRUNCATION_CODES
         budget = max(0, budget - used)
         key = f"{dom_name}/{fpath}"
         if rendered:
             file_displayed += 1
             if was_trunc:
                 file_partial_truncated += 1
+            if gap_code is not None:
+                display_gaps.append((gap_code, "file", 1))
             file_diffs[key] = rendered
             t_note = ", truncated" if was_trunc else ""
             summary_lines.append(f"  [file-diff] {key} ({used}B unified diff{t_note})")
         else:
             file_omitted += 1
+            display_gaps.append((gap_code or _V11C.GAP_CONTENT_DIGEST_ONLY, "file", 1))
 
     if file_omitted > 0:
         summary_lines.append(
@@ -2171,7 +2323,9 @@ def render_v11_briefing_annotations(
             t_total += 1
             o_kind = o_ent[0] if o_ent is not None else "absent"
             n_kind = n_ent[0] if n_ent is not None else "absent"
-            if o_kind == "dir" or n_kind == "dir":
+            # `dir <-> file` is NOT a pure directory change: the file side's bytes are content that must be shown (or recorded as
+            # a typed gap) like any other file, so only `absent|dir -> absent|dir` takes the one-line directory branch.
+            if (o_kind == "dir" or n_kind == "dir") and o_kind != "file" and n_kind != "file":
                 o_desc = f"{o_kind}({oct(o_ent[1])})" if o_ent is not None else "absent"
                 n_desc = f"{n_kind}({oct(n_ent[1])})" if n_ent is not None else "absent"
                 msg = f"dir-change {tid}/{rel}: {o_desc} -> {n_desc}"
@@ -2182,9 +2336,23 @@ def render_v11_briefing_annotations(
                     t_displayed += 1
                 else:
                     t_omitted += 1
+                    display_gaps.append((_V11C.GAP_DIFF_BUDGET_EXHAUSTED, "tree", 1))
                 continue
-            # Both absent/file (at least one is "file"). Check mode-only change on identical content!
-            if o_ent is not None and n_ent is not None and o_ent[2] == n_ent[2] and o_ent[3] == n_ent[3]:
+            # At least one side is a "file" (the other is absent, a file, or a directory being replaced by / replacing it).
+            kind_change = o_kind != n_kind and "dir" in (o_kind, n_kind)
+            kind_prefix = ""
+            if kind_change:
+                o_kd = f"{o_kind}({oct(o_ent[1])})" if o_ent is not None else "absent"
+                n_kd = f"{n_kind}({oct(n_ent[1])})" if n_ent is not None else "absent"
+                kind_prefix = f"# kind-change {tid}/{rel}: {o_kd} -> {n_kd}\n"
+            # Check mode-only change on identical content!
+            if (
+                not kind_change
+                and o_ent is not None
+                and n_ent is not None
+                and o_ent[2] == n_ent[2]
+                and o_ent[3] == n_ent[3]
+            ):
                 msg = f"mode-change {tid}/{rel}: {oct(o_ent[1])} -> {oct(n_ent[1])}"
                 mb = len(msg.encode("utf-8"))
                 if mb <= budget:
@@ -2193,28 +2361,44 @@ def render_v11_briefing_annotations(
                     t_displayed += 1
                 else:
                     t_omitted += 1
+                    display_gaps.append((_V11C.GAP_DIFF_BUDGET_EXHAUSTED, "tree", 1))
                 continue
             mode_note = ""
-            if o_ent is not None and n_ent is not None and o_ent[1] != n_ent[1]:
+            if not kind_change and o_ent is not None and n_ent is not None and o_ent[1] != n_ent[1]:
                 mode_note = f" [mode {oct(o_ent[1])} -> {oct(n_ent[1])}]"
-            if (o_ent is not None and o_ent[4] is None) or (n_ent is not None and n_ent[4] is None):
-                o_d = f"{o_ent[2]}B {oct(o_ent[1])} sha256:{o_ent[3][:12]}" if o_ent else "absent"
-                n_d = f"{n_ent[2]}B {oct(n_ent[1])} sha256:{n_ent[3][:12]}" if n_ent else "absent"
-                msg = f"large-file {tid}/{rel}: {o_d} -> {n_d}"
+            if (o_kind == "file" and o_ent is not None and o_ent[4] is None) or (
+                n_kind == "file" and n_ent is not None and n_ent[4] is None
+            ):
+                o_d = (
+                    f"{o_ent[2]}B {oct(o_ent[1])} sha256:{o_ent[3][:12]}"
+                    if o_ent is not None and o_kind == "file"
+                    else (f"dir({oct(o_ent[1])})" if o_ent is not None else "absent")
+                )
+                n_d = (
+                    f"{n_ent[2]}B {oct(n_ent[1])} sha256:{n_ent[3][:12]}"
+                    if n_ent is not None and n_kind == "file"
+                    else (f"dir({oct(n_ent[1])})" if n_ent is not None else "absent")
+                )
+                msg = f"{kind_prefix}large-file {tid}/{rel}: {o_d} -> {n_d}"
                 mb = len(msg.encode("utf-8"))
                 if mb <= budget:
                     budget -= mb
                     per_rel[rel] = msg
                     t_displayed += 1
+                    # Digest-only: content over the diff input bound (or the aggregate tree read bound) is never shown.
+                    display_gaps.append((_V11C.GAP_CONTENT_OVERSIZED, "tree", 1))
                 else:
                     t_omitted += 1
+                    display_gaps.append((_V11C.GAP_DIFF_BUDGET_EXHAUSTED, "tree", 1))
                 continue
-            ob = o_ent[4] if o_ent is not None else None
-            nb = n_ent[4] if n_ent is not None else None
-            mode_prefix = (f"# mode-change {tid}/{rel}: {oct(o_ent[1])} -> {oct(n_ent[1])}\n" if mode_note else "")
+            ob = o_ent[4] if o_ent is not None and o_kind == "file" else None
+            nb = n_ent[4] if n_ent is not None and n_kind == "file" else None
+            mode_prefix = kind_prefix + (
+                f"# mode-change {tid}/{rel}: {oct(o_ent[1])} -> {oct(n_ent[1])}\n" if mode_note else ""
+            )
             prefix_b = len(mode_prefix.encode("utf-8"))
             eff_budget = budget - prefix_b if mode_prefix else budget
-            rendered, used, was_trunc = _format_unified_diff_bounded(
+            rendered, used, gap_code = _format_unified_diff_bounded_ex(
                 ob, nb, label=f"{tid}/{rel}", budget_remaining=max(0, eff_budget)
             )
             if rendered:
@@ -2222,10 +2406,13 @@ def render_v11_briefing_annotations(
                 budget = max(0, budget - (prefix_b + used))
                 per_rel[rel] = full_r
                 t_displayed += 1
-                if was_trunc:
+                if gap_code in _V11C.DISPLAY_GAP_TRUNCATION_CODES:
                     t_partial_trunc += 1
+                if gap_code is not None:
+                    display_gaps.append((gap_code, "tree", 1))
             else:
                 t_omitted += 1
+                display_gaps.append((gap_code or _V11C.GAP_CONTENT_DIGEST_ONLY, "tree", 1))
         tkey = f"{dom_name}/{tid}"
         t_trunc = bool(t_omitted > 0 or t_partial_trunc > 0)
         tree_diff_stats[tkey] = {
@@ -2291,11 +2478,15 @@ def render_v11_briefing_annotations(
         "partial_truncated": file_partial_truncated,
         "truncated": bool(file_omitted > 0 or file_partial_truncated > 0),
     }
-    briefing_truncated = bool(
-        file_diff_stats["truncated"] or any(st["truncated"] for st in tree_diff_stats.values())
-    )
+    completeness = _V11C.DisplayCompleteness.of(display_gaps)
+    # One verdict, no parallel booleans: the legacy flag is a pure function of the canonical object.
+    briefing_truncated = completeness.truncated
     if briefing_truncated:
         summary_lines.append("  [briefing-truncated] one or more diffs were truncated or omitted due to display budget")
+    if not completeness.complete:
+        summary_lines.append(
+            "  [briefing-incomplete] this briefing does not show everything it binds: " + ", ".join(completeness.reason_codes())
+        )
 
     annotations: dict[str, Any] = {
         "file_diffs": file_diffs,
@@ -2303,6 +2494,7 @@ def render_v11_briefing_annotations(
         "tree_diffs": tree_diffs,
         "tree_diff_stats": tree_diff_stats,
         "briefing_truncated": briefing_truncated,
+        "display_completeness": completeness.to_doc(),
         "dev_path_warnings": dev_path_warnings,
         "sweep_removals": sweep_removals,
     }
@@ -2804,6 +2996,11 @@ def validate_v11_tombstone_context(
     entries = ctx.get("entries")
     if not isinstance(entries, Mapping):
         raise V11Stage4Error("tombstone context missing entries mapping", code="tombstone_context_mismatch")
+    receipt = ctx.get("display_receipt_sha256")
+    if receipt is not None and not (
+        isinstance(receipt, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", receipt) is not None
+    ):
+        raise V11Stage4Error("invalid display_receipt_sha256 in tombstone context", code="tombstone_context_mismatch")
     eff_pw = pw_dir_resolver if pw_dir_resolver is not None else default_pw_dir_resolver
 
     expected_keys = _collect_goal_explicit_tombstone_keys(goal_doc)
@@ -2851,10 +3048,14 @@ def build_v11_tombstone_context(
     prior_tombstone_context: Mapping[str, Any] | None = None,
     goal_sha256: str | None = None,
     prior_goal_sha256: str | None = None,
+    display_receipt_sha256: str | None = None,
     pw_dir_resolver: Callable[[str], str | None] | None = None,
     extra_state_dirs: Collection[str] = (),
 ) -> dict[str, Any]:
     """Capture authenticated previous owner & authorized scope for every explicit v11 tombstone (H1/H4).
+
+    `display_receipt_sha256` (N6/E10, #204) binds the accepted transition's complete-display receipt into this document. The
+    context's SHA-256 is committed in the anchor-attested ReplayStore, so the receipt is authenticated by the same chain.
 
     - Present -> absent ordinary transitions retain `previous_owner` and `authorized_scope="ordinary"`.
     - Carried-forward absent -> absent tombstones MUST inherit from `prior_tombstone_context` (fail closed if missing!).
@@ -2941,6 +3142,8 @@ def build_v11_tombstone_context(
         out["goal_sha256"] = goal_sha256
     if prior_goal_sha256 is not None:
         out["prior_goal_sha256"] = prior_goal_sha256
+    if display_receipt_sha256 is not None:
+        out["display_receipt_sha256"] = display_receipt_sha256
     validate_v11_tombstone_context(
         out,
         goal_doc,
@@ -5025,6 +5228,9 @@ _DOCTOR_OWNER_CODES: frozenset[str] = frozenset(
         "approval_required",
         "pending_owner_consent",
         "pending_release_needs_owner",
+        # N6/E10 (#204): a `require_complete_display` device whose active generation carries no display evidence (accepted
+        # before the pin) needs the owner to cut and accept a new release; a tampered/unbound digest is `integrity_error`.
+        "display_incomplete",
     }
 )
 # `needs-release`: the verified TUF metadata on the device is expired; only a fresh signed release resolves it.
