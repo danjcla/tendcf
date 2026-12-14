@@ -15,6 +15,7 @@ Fixtures (TUF keyring, v11 goal/release builders, `_Device`, signer) are reused 
 from __future__ import annotations
 
 import copy
+import dataclasses
 import importlib.util
 import io
 import json
@@ -2327,9 +2328,9 @@ class TestOffStateStagingRound6(_E2EBase):
             with self.subTest(label):
                 st = os.stat(tmp)
                 self.assertIsNone(
-                    _DV._open_verified_temp_parent(os.fspath(cand), state, ([], {(st.st_dev, st.st_ino)}, set()))
+                    _DV._open_verified_temp_parent(os.fspath(cand), state, _DV._ProtectedProfile([], {(st.st_dev, st.st_ino)}, set()))
                 )
-        pfd_ok = _DV._open_verified_temp_parent(os.fspath(sub), state, ([], set(), set()))
+        pfd_ok = _DV._open_verified_temp_parent(os.fspath(sub), state, _DV._ProtectedProfile([], set(), set()))
         self.assertIsNotNone(pfd_ok)
         os.close(pfd_ok[0])
 
@@ -2342,9 +2343,9 @@ class TestOffStateStagingRound6(_E2EBase):
         st = os.stat(pre)
         pfd = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY)
         self.addCleanup(os.close, pfd)
-        self.assertEqual(_DV._ensure_offstate_ns_in(pfd, tmp, ([], {(st.st_dev, st.st_ino)}, set())), self._ns_name(1))
-        self.assertEqual(_DV._ensure_offstate_ns_in(pfd, tmp, ([], set(), {(st.st_dev, st.st_ino)})), self._ns_name(1))
-        self.assertEqual(_DV._ensure_offstate_ns_in(pfd, tmp, ([], set(), set())), self._ns_name(0))
+        self.assertEqual(_DV._ensure_offstate_ns_in(pfd, tmp, _DV._ProtectedProfile([], {(st.st_dev, st.st_ino)}, set())), self._ns_name(1))
+        self.assertEqual(_DV._ensure_offstate_ns_in(pfd, tmp, _DV._ProtectedProfile([], set(), {(st.st_dev, st.st_ino)})), self._ns_name(1))
+        self.assertEqual(_DV._ensure_offstate_ns_in(pfd, tmp, _DV._ProtectedProfile([], set(), set())), self._ns_name(0))
 
     def test_a_tmpdir_equal_to_the_anchor_or_an_output_parent_is_never_written_on_a_refusal(self) -> None:
         with _env(), _no_carve_out():
@@ -2366,6 +2367,99 @@ class TestOffStateStagingRound6(_E2EBase):
             self.assertEqual(cm.exception.code, "display_incomplete", str(cm.exception))
             self.assertEqual((_strict_snapshot(dev.state), _strict_snapshot(anchor_dir), _strict_snapshot(out)), before)
             self.assertEqual(os.listdir(dev.root / self._ns_name(0)), [".coord.lock"])
+
+    def test_a_failing_pinned_anchor_discovery_propagates_before_any_staging_location_is_chosen(self) -> None:
+        """Round 8: a valid env anchor plus an invalid second locator must refuse BEFORE the valid anchor's parent can be
+        selected as the temp parent (which would write the namespace and `.coord.lock` into it)."""
+        with _env(), _no_carve_out():
+            dev, calls, _out = self._round4_fixture_for_lifecycle(pin=False)
+            valid_dir = dev.root / "valid-anchor"
+            valid_dir.mkdir(mode=0o700)
+            env = {
+                "TENDCF_ROLLBACK_ANCHOR": os.fspath(valid_dir / "anchor.json"),
+                "TENDCF_ANCHOR_LOCATOR_FILE": os.fspath(dev.root / "missing-locator"),
+            }
+            for name in ("propose", "accept"):
+                with self.subTest(call=name):
+                    before = _strict_snapshot(valid_dir)
+                    with mock.patch.dict(os.environ, env), self._temp_env(valid_dir, ("/tmp",)):
+                        with self.assertRaises(_DV.DeviceValidateError) as cm:
+                            calls[name]()
+                    self.assertIn("locator", str(cm.exception).lower(), str(cm.exception))
+                    self.assertEqual(os.listdir(valid_dir), [], f"{name}: the valid anchor's parent was written")
+                    self.assertEqual(_strict_snapshot(valid_dir), before)
+
+    def test_generations_root_is_a_protected_directory_for_off_state_staging(self) -> None:
+        with _env(), _no_carve_out():
+            dev, calls, _out = self._round4_fixture_for_lifecycle(pin=False)
+            gens = dev.root / "gens"
+            gens.mkdir(mode=0o700)
+            cfg = dataclasses.replace(_DV._load_device_config(dev.state), generations_root=gens)
+            seen: list[Any] = []
+            real = _DV._offstate_staging_root
+
+            def spy(abs_state: Path, protected: Any = ()) -> Path:
+                seen.extend(protected)
+                return real(abs_state, protected)
+
+            bundle = calls["propose"].keywords.get("release_source") or calls["propose"].args[1]
+            with mock.patch.object(_DV, "_offstate_staging_root", spy):
+                with _DV._staged_release_dir(
+                    dev.state, release_source=Path(bundle), is_bundle=True, read_only=True, lock_timeout=5,
+                    off_state=True, bootstrap_config=cfg,
+                ):
+                    pass
+            self.assertIn(gens, [Path(p) for p in seen if p is not None])
+
+    def test_absent_case_or_normalisation_aliases_of_protected_paths_are_skipped_before_mkdir(self) -> None:
+        root = self._scratch()
+        state = self._state()
+        tmp = root / "T"
+        tmp.mkdir(mode=0o700)
+        euid = os.geteuid()
+        alias0 = tmp / f"TENDCF-OFFSTATE-V1-UID{euid}"  # absent; equals candidate 0 on a case-insensitive volume
+        alias1 = tmp / f"TendCF-Offstate-v1-uid{euid}-1" / "anchor"  # absent descendant: candidate 1 is its first missing ancestor
+        with self._temp_env(tmp, ()):
+            profile = _DV._protected_profile(state, [alias0, alias1])
+            self.assertEqual(len(profile.absent), 2, profile.absent)
+            ns = _DV._offstate_staging_root(state, [alias0, alias1])
+        self.assertEqual(ns, tmp.resolve() / self._ns_name(2))
+        self.assertEqual(sorted(os.listdir(tmp)), [self._ns_name(2)], "a skipped alias candidate was created")
+
+    def test_a_temp_parent_aliasing_an_absent_protected_path_is_rejected(self) -> None:
+        root = self._scratch()
+        state = self._state()
+        real = root / "T" / "sub"
+        real.mkdir(parents=True, mode=0o700)
+        os.chmod(root / "T", 0o700)
+        absent = root / "t"  # differs only by case from the existing `T` (an alias on a case-insensitive volume)
+        profile = _DV._protected_profile(state, [absent])
+        for cand in (root / "T", real):
+            with self.subTest(cand=cand):
+                self.assertIsNone(_DV._open_verified_temp_parent(os.fspath(cand), state, profile))
+        other = root / "U"
+        other.mkdir(mode=0o700)
+        ok = _DV._open_verified_temp_parent(os.fspath(other), state, profile)
+        self.assertIsNotNone(ok)
+        os.close(ok[0])
+
+    def test_a_non_owned_leaf_is_not_writable_by_owner_bits_when_the_effective_access_probe_is_unavailable(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root passes the fallback")
+        st = os.stat("/")
+        if st.st_uid == os.geteuid() or stat.S_IMODE(st.st_mode) & 0o003 == 0o003:
+            self.skipTest("needs a non-owned leaf without world write")
+        state = self._state()
+        self.assertIsNone(_DV._open_verified_temp_parent("/", state))  # real effective-id probe: not writable
+        with mock.patch.object(os, "supports_effective_ids", set()):
+            self.assertIsNone(_DV._open_verified_temp_parent("/", state), "owner bits of a root-owned 0o755 dir were trusted")
+        sticky = self._scratch() / "w"
+        sticky.mkdir()
+        os.chmod(sticky, 0o1777)
+        with mock.patch.object(os, "supports_effective_ids", set()):
+            ok = _DV._open_verified_temp_parent(os.fspath(sticky), state)
+        self.assertIsNotNone(ok)
+        os.close(ok[0])
 
     # -- adopted namespace must be exactly 0o700 and ACL-clean ---------------------------------------------------------------
     def test_an_existing_namespace_with_a_third_party_acl_or_mode_0500_is_skipped_unmodified(self) -> None:

@@ -70,7 +70,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Collection, Iterator, Mapping, Sequence
+from typing import Any, Collection, Iterator, Mapping, NamedTuple, Sequence
 
 
 def _load_sibling_tool(module_name: str, filename: str) -> Any:
@@ -3336,7 +3336,7 @@ def _locked_staging_dir(
     """Reclaim abandoned staging dirs FIRST, then register a locked private `0o700` staging dir (bounded wait; Astra R5 M1).
 
     `check_privileged_ancestors=False` is for the #204 off-state namespace only (`_offstate_staging_root`): its parent
-    (a sticky `/tmp` or a private `TMPDIR`) was already proven rename-protected by `_assert_dir_ancestry_rename_protected`
+    (a sticky `/tmp` or a private `TMPDIR`) was already proven rename-protected by `_open_trusted_dir_chain`
     and the namespace itself is an euid-owned `0o700` directory verified through a descriptor, so the root-only
     "every ancestor is non-writable" rule (which a sticky `/tmp` can never satisfy) is not applied again.
     """
@@ -10355,10 +10355,12 @@ def _staged_release_dir(
         protected.extend(protected_paths)
         if cfg_pre.rollback_anchor_path:
             protected.append(Path(cfg_pre.rollback_anchor_path).parent)
-        try:
-            protected.extend(p.parent for _src, p in _discover_pinned_anchor_paths(abs_state, cfg_pre))
-        except DeviceValidateError:
-            pass  # the locked path reports an invalid pinned anchor; it is not a staging-area concern
+        if cfg_pre.generations_root is not None:
+            protected.append(cfg_pre.generations_root)
+        # A discovery failure (e.g. an invalid second locator) must propagate BEFORE any staging location is chosen: swallowing
+        # it would drop the protection of every valid pin collected before the failing one, and the valid anchor's parent could
+        # then receive the namespace and its coordination lock before the command refuses.
+        protected.extend(p.parent for _src, p in _discover_pinned_anchor_paths(abs_state, cfg_pre))
     offstate_root = _offstate_staging_root(abs_state, protected) if (off_state and not preview_only) else None
     with _locked_staging_dir(
         os.fspath(offstate_root) if offstate_root is not None else staging_parent,
@@ -12294,7 +12296,15 @@ _DIR_NOFOLLOW_FLAGS = (
 )
 
 
-_ProtectedProfile = tuple[list[Path], set[tuple[int, int]], set[tuple[int, int]]]
+class _ProtectedProfile(NamedTuple):
+    """Protected-directory facts: resolved `paths`, `self_ids`/`ancestor_ids` identities of the existing ones and of their
+    ancestors, and `absent`: `(identity of the nearest existing ancestor, folded names of the missing tail)` for each
+    protected path that does not exist yet (case-insensitive volumes cannot be compared by spelling or by inode)."""
+
+    paths: list[Path]
+    self_ids: set[tuple[int, int]]
+    ancestor_ids: set[tuple[int, int]]
+    absent: tuple[tuple[tuple[int, int], tuple[str, ...]], ...] = ()
 
 
 def _protected_profile(abs_state: Path, protected_paths: Sequence[Path | str | None] = ()) -> _ProtectedProfile:
@@ -12308,6 +12318,7 @@ def _protected_profile(abs_state: Path, protected_paths: Sequence[Path | str | N
     paths: list[Path] = []
     self_ids: set[tuple[int, int]] = set()
     ancestor_ids: set[tuple[int, int]] = set()
+    absent: list[tuple[tuple[int, int], tuple[str, ...]]] = []
     for raw in (abs_state, *protected_paths):
         if raw is None:
             continue
@@ -12316,13 +12327,22 @@ def _protected_profile(abs_state: Path, protected_paths: Sequence[Path | str | N
             if path not in paths:
                 paths.append(path)
         rp = Path(os.path.realpath(os.fspath(raw)))
+        anchor_found = False
         for i, cur in enumerate((rp, *rp.parents)):
             try:
                 st = os.lstat(os.fspath(cur))
             except OSError:
                 continue
             (self_ids if i == 0 else ancestor_ids).add((st.st_dev, st.st_ino))
-    return paths, self_ids, ancestor_ids
+            if i > 0 and not anchor_found:
+                # `rp` is absent: remember the nearest existing ancestor and the (case/NFC-folded) missing tail so that an
+                # alias differing only in case or normalization is still recognised on a case-insensitive volume.
+                anchor_found = True
+                tail = tuple(_fold_protected_fs_name(seg) for seg in rp.relative_to(cur).parts)
+                absent.append(((st.st_dev, st.st_ino), tail))
+            elif i == 0:
+                anchor_found = True
+    return _ProtectedProfile(paths, self_ids, ancestor_ids, tuple(absent))
 
 
 def _open_trusted_dir_chain(path: Path, *, label: str) -> tuple[int, list[tuple[int, int]]]:
@@ -12376,6 +12396,28 @@ def _open_trusted_dir_chain(path: Path, *, label: str) -> tuple[int, list[tuple[
         raise
 
 
+def _leaf_is_writable(dir_fd: int, st: os.stat_result) -> bool:
+    """Is the opened directory writable and searchable by the ids this process creates files with? Fail closed if unsure.
+
+    Uses `faccessat(AT_EACCESS)` (`effective_ids=True`, `dir_fd`) where the platform supports it, so a split-credential
+    process is judged by its EFFECTIVE ids. When that probe is unsupported or errors the answer is derived from the mode:
+    root passes; the owner needs `0o300`; any other user needs world write+search (`0o003`) because group membership is
+    not modelled here (owner bits of a root-owned `0o755` leaf say nothing about a non-owner).
+    """
+    try:
+        if os.access in os.supports_dir_fd and os.access in os.supports_effective_ids:
+            return bool(os.access(".", os.W_OK | os.X_OK, dir_fd=dir_fd, effective_ids=True))
+    except (OSError, NotImplementedError):
+        pass
+    euid = os.geteuid()
+    mode = stat.S_IMODE(st.st_mode)
+    if euid == 0:
+        return True
+    if st.st_uid == euid:
+        return (mode & 0o300) == 0o300
+    return (mode & 0o003) == 0o003
+
+
 def _open_verified_temp_parent(
     candidate: str, abs_state: Path, profile: _ProtectedProfile | None = None
 ) -> tuple[int, Path] | None:
@@ -12384,7 +12426,7 @@ def _open_verified_temp_parent(
     The candidate is resolved once with `realpath` and the resolved path is then re-walked component by component from `/`
     (`_open_trusted_dir_chain`: `O_DIRECTORY|O_NOFOLLOW` on every component, each root/euid-owned and rename-protected),
     so a symlink swapped into any component after the resolution fails closed instead of redirecting the returned
-    pathname. The leaf must also be effectively writable and searchable (`_assert_dir_fd_effectively_writable`: effective
+    pathname. The leaf must also be effectively writable and searchable (`_leaf_is_writable`: effective
     ids where the platform supports `faccessat(AT_EACCESS)`, the owner bits for a non-root euid, so a split-credential
     process is judged by the ids it will actually create files with), and neither equal to nor inside `abs_state` or any
     other protected directory (by path AND `(st_dev, st_ino)` identity of every component). Under `euid == 0` the access
@@ -12392,7 +12434,8 @@ def _open_verified_temp_parent(
     non-sticky `0o777` directory and a replaceable ancestor. Any failure returns `None` so the caller can try the next
     candidate (the caller fails closed with `io_error` when none qualifies).
     """
-    paths, self_ids, _ancestor_ids = profile if profile is not None else _protected_profile(abs_state)
+    prof = profile if profile is not None else _protected_profile(abs_state)
+    paths, self_ids = prof.paths, prof.self_ids
     try:
         parent = Path(os.path.realpath(candidate))
     except (OSError, ValueError):
@@ -12406,7 +12449,16 @@ def _open_verified_temp_parent(
     try:
         if any(ident in self_ids for ident in idents):
             raise DeviceValidateError("REFUSED: staging parent is a protected directory or inside one", code="io_error")
-        _assert_dir_fd_effectively_writable(pfd, os.fstat(pfd), label="ephemeral staging parent")
+        folded_parts = [_fold_protected_fs_name(seg) for seg in parent.parts]
+        for anc_ident, rem in prof.absent:
+            for k, ident in enumerate(idents):
+                tail = folded_parts[k + 1 :]
+                if ident == anc_ident and rem and len(tail) >= len(rem) and tuple(tail[: len(rem)]) == rem:
+                    raise DeviceValidateError(
+                        "REFUSED: staging parent aliases a not-yet-existing protected directory", code="io_error"
+                    )
+        if not _leaf_is_writable(pfd, os.fstat(pfd)):
+            raise DeviceValidateError("REFUSED: staging parent is not writable and searchable", code="io_error")
     except (DeviceValidateError, OSError):
         os.close(pfd)
         return None
@@ -12447,9 +12499,17 @@ def _ensure_offstate_ns_in(pfd: int, parent: Path | None = None, profile: _Prote
     means every probe was unusable.
     """
     euid = os.geteuid()
-    paths, self_ids, ancestor_ids = profile if profile is not None else ([], set(), set())
+    prof = profile if profile is not None else _ProtectedProfile([], set(), set())
+    paths, self_ids, ancestor_ids = prof.paths, prof.self_ids, prof.ancestor_ids
+    pst = os.fstat(pfd)
+    parent_ident = (pst.st_dev, pst.st_ino)
     for i in range(_OFFSTATE_NS_MAX_PROBES):
         name = f"{_OFFSTATE_NS_PREFIX}{euid}" + (f"-{i}" if i else "")
+        folded = _fold_protected_fs_name(name)
+        # A protected path that does not exist yet has no inode: on a case-insensitive volume `mkdir` would create it under
+        # an alias spelling. Skip any candidate that is (or is an ancestor of) the first missing component beneath this parent.
+        if any(anc == parent_ident and rem and rem[0] == folded for anc, rem in prof.absent):
+            continue
         if parent is not None:
             cand = parent / name
             if any(cand == prot or cand.is_relative_to(prot) or prot.is_relative_to(cand) for prot in paths):
