@@ -459,6 +459,9 @@ class GenerationMeta:
     applied_at: str
     custom: Mapping[str, Any] = dataclasses.field(default_factory=dict)
     v11_tombstone_context_sha256: str | None = None
+    # N6/E10 (#204): `briefing_sha256` of the verified COMPLETE display this generation was accepted under. Recorded only on a
+    # device pinning `require_complete_display`; `apply-user` refuses an active generation that lacks it. Not a goal-file field.
+    display_complete_briefing_sha256: str | None = None
 
     def to_persisted_dict(self) -> dict[str, Any]:
         """Bounded on-disk representation (omits unbounded `targets.custom`, which is derived from signed `targets.json`)."""
@@ -479,6 +482,8 @@ class GenerationMeta:
         }
         if self.v11_tombstone_context_sha256 is not None:
             out["v11_tombstone_context_sha256"] = self.v11_tombstone_context_sha256
+        if self.display_complete_briefing_sha256 is not None:
+            out["display_complete_briefing_sha256"] = self.display_complete_briefing_sha256
         return out
 
     def to_dict(self) -> dict[str, Any]:
@@ -507,7 +512,7 @@ class GenerationMeta:
             "goal_schema_version",
             "applied_at",
         }
-        optional_keys = {"custom", "v11_tombstone_context_sha256"}
+        optional_keys = {"custom", "v11_tombstone_context_sha256", "display_complete_briefing_sha256"}
         doc_keys = set(doc.keys())
         if not base_keys.issubset(doc_keys) or not doc_keys.issubset(base_keys | optional_keys) or doc["schema_version"] != 1:
             raise DeviceValidateError("REFUSED: invalid release-meta.json shape", code="integrity_error")
@@ -524,6 +529,9 @@ class GenerationMeta:
         tomb_ctx_sha = doc.get("v11_tombstone_context_sha256")
         if tomb_ctx_sha is not None and (not isinstance(tomb_ctx_sha, str) or not _TUF.RAW_SHA256_RE.match(tomb_ctx_sha)):
             raise DeviceValidateError("REFUSED: invalid release-meta.v11_tombstone_context_sha256", code="integrity_error")
+        disp_sha = doc.get("display_complete_briefing_sha256")
+        if disp_sha is not None and (not isinstance(disp_sha, str) or not _AE.SHA256_RE.match(disp_sha)):
+            raise DeviceValidateError("REFUSED: invalid release-meta.display_complete_briefing_sha256", code="integrity_error")
         try:
             _TUF.parse_utc_timestamp(doc["applied_at"], label="release-meta.applied_at")
         except _TUF.TufReleaseError as exc:
@@ -552,6 +560,7 @@ class GenerationMeta:
             applied_at=doc["applied_at"],
             custom=resolved_custom,
             v11_tombstone_context_sha256=tomb_ctx_sha,
+            display_complete_briefing_sha256=disp_sha,
         )
 
 
@@ -3022,6 +3031,10 @@ def _unpack_host_bundle_safely(
 # ---------------------------------------------------------------------------
 # State helpers, cryptographic generation integrity verification, & apply/status
 # ---------------------------------------------------------------------------
+
+
+# `display_incomplete` (N6/E10, #204) is a read-only refusal: a pinned device writes no `rejects/` entry for it.
+_REJECTION_LOG_EXEMPT_CODES = ("lock_timeout", "usage_error", "display_incomplete")
 
 
 def _record_rejection(state_dir: Path, *, err: DeviceValidateError, now: datetime.datetime) -> str | None:
@@ -10213,6 +10226,9 @@ class _VerifiedRelease:
     result_base: dict[str, Any]
     state_dir: Path | None = None
     v11_quarantined: Any | None = None
+    # N6/E10 (#204): set by the accept / hold-completion paths of a `require_complete_display` device once the device itself
+    # recomputed a complete verdict; persisted into the committed generation's release-meta (see `GenerationMeta`).
+    display_complete_briefing_sha256: str | None = None
 
 
 @contextlib.contextmanager
@@ -10965,6 +10981,17 @@ def _commit_verified_generation_locked(
                     mode=0o600,
                     label=v11s4_tc.TOMBSTONE_CONTEXT_FILENAME,
                 )
+            display_evidence = vc.display_complete_briefing_sha256
+            if (
+                display_evidence is None
+                and vc.cfg.require_complete_display
+                and vc.prior_meta is not None
+                and vc.prior_meta.display_complete_briefing_sha256 is not None
+                and hmac.compare_digest(vc.prior_meta.goal_sha256, vc.goal_sha)
+                and hmac.compare_digest(vc.prior_meta.policy_tar_sha256, vc.policy_sha)
+            ):
+                # A metadata refresh of the identical goal+policy keeps the evidence of the transition that was displayed.
+                display_evidence = vc.prior_meta.display_complete_briefing_sha256
             gen_meta = GenerationMeta(
                 host_id=vc.cfg.host_id,
                 host_key=vc.cfg.host_key,
@@ -10980,6 +11007,7 @@ def _commit_verified_generation_locked(
                 applied_at=_TUF.format_utc_timestamp(current_time),
                 custom=vc.verified.targets.custom,
                 v11_tombstone_context_sha256=tombstone_ctx_sha,
+                display_complete_briefing_sha256=display_evidence if vc.cfg.require_complete_display else None,
             )
             _atomic_write_file_at_dfd(
                 stage_dfd,
@@ -11121,6 +11149,14 @@ def verify_and_apply_release(
             "(use `propose` + `accept` after `configure-consent`)",
             code="consent_required",
         )
+    if gate_cfg_push is not None and gate_cfg_push.require_complete_display and not dry_run:
+        # N6/E10 (#204): push-only apply carries no briefing at all, so a device that pins `require_complete_display` can
+        # never commit through it (the release must arrive through `propose` + `accept`, which recompute the verdict).
+        raise DeviceValidateError(
+            "REFUSED: this device pins require_complete_display; push-only apply is never permitted "
+            "(use `propose` + `accept` after `configure-consent`)",
+            code="consent_required",
+        )
     abs_proj = _resolve_output_abs_path(projection_out, label="projection_out")
     abs_pol = _resolve_output_abs_path(policy_symlink, label="policy_symlink")
 
@@ -11153,6 +11189,12 @@ def verify_and_apply_release(
                     # the release must arrive through `propose` + `accept`), even if no store/witness exists yet.
                     raise DeviceValidateError(
                         "REFUSED: this device pins disallow_simulated_anchor; push-only apply is never permitted "
+                        "(use `propose` + `accept` after `configure-consent`)",
+                        code="consent_required",
+                    )
+                if not dry_run and cfg_now.require_complete_display:
+                    raise DeviceValidateError(
+                        "REFUSED: this device pins require_complete_display; push-only apply is never permitted "
                         "(use `propose` + `accept` after `configure-consent`)",
                         code="consent_required",
                     )
@@ -11299,13 +11341,26 @@ def _render_change_briefing_ex(
     ]
     if updates_recovery_owners:
         summary_lines.append("Recovery authority: replaces independent witness pinned_owners with proposed goal owners")
+    goal_sv = int(vc.goal_doc["schema_version"])
     initial_scope: dict[str, Any] | None = None
     if is_first:
         managed_domains, delib_unmanaged_domains, not_migrated_domains = _extract_managed_domains(vc.goal_doc)
         scope_domains: dict[str, Any] = {}
         entry_lines: list[str] = []
         raw_domains = vc.goal_doc.get("domains", {})
-        for dom_name in managed_domains:
+        # N6/E10 (#204): the v11 contract allows entries in a `not-yet-migrated` domain too, and they are part of what first
+        # adoption installs. Inventory every populated domain (they count against the same initial-entry cap) while
+        # `managed_domains` keeps its separate confirmation semantics. A not-yet-migrated domain without entries is skipped,
+        # so the briefing bytes of such goals are unchanged.
+        inventory_domains = sorted(
+            set(managed_domains)
+            | {
+                d
+                for d in not_migrated_domains
+                if isinstance(raw_domains.get(d), Mapping) and "entries" in raw_domains[d]
+            }
+        )
+        for dom_name in inventory_domains:
             dom_obj = raw_domains[dom_name]
             entries = dom_obj.get("entries", {}) if isinstance(dom_obj, Mapping) else {}
             dom_entries: dict[str, Any] = {}
@@ -11374,8 +11429,12 @@ def _render_change_briefing_ex(
                             has_old = "old" in entry_diff
                             has_new = "new" in entry_diff
                             op = "modify" if (has_old and has_new) else ("add" if has_new else "remove")
+                            if not has_old and not has_new:
+                                # an empty leaf is neither an add, a remove nor a modify; it is not a renderable change
+                                display_gaps.append(("entry_non_renderable", "hunks", 1))
                         else:
                             op = "change"
+                            display_gaps.append(("entry_non_renderable", "hunks", 1))
                         hunk_items.append(f"  - [{op}] {dom_name}/{kind_name}:{eid}")
         cov_items: list[str] = []
         if not isinstance(cov, Mapping):
@@ -11396,11 +11455,14 @@ def _render_change_briefing_ex(
         if len(hunk_items) > BRIEFING_MAX_HUNK_LINES:
             summary_lines.append(f"  ... ({len(hunk_items) - BRIEFING_MAX_HUNK_LINES} more hunk(s))")
             display_gaps.append(("entry_cap_exceeded", "hunks", len(hunk_items) - BRIEFING_MAX_HUNK_LINES))
-        summary_lines.extend(cov_items[:BRIEFING_MAX_COVERAGE_LINES])
-        if len(cov_items) > BRIEFING_MAX_COVERAGE_LINES:
-            summary_lines.append(f"  ... ({len(cov_items) - BRIEFING_MAX_COVERAGE_LINES} more coverage change(s))")
-            display_gaps.append(("entry_cap_exceeded", "coverage", len(cov_items) - BRIEFING_MAX_COVERAGE_LINES))
-    goal_sv = int(vc.goal_doc["schema_version"])
+        # Coverage lines are new in #204. Pre-v11 goals on an UNPINNED device keep their exact historical summary bytes (and so
+        # their briefing digests, including the hold re-renders of both historical formats); a pinned device lists them, so its
+        # verdict can honestly call the display complete.
+        if goal_sv >= 11 or vc.cfg.require_complete_display:
+            summary_lines.extend(cov_items[:BRIEFING_MAX_COVERAGE_LINES])
+            if len(cov_items) > BRIEFING_MAX_COVERAGE_LINES:
+                summary_lines.append(f"  ... ({len(cov_items) - BRIEFING_MAX_COVERAGE_LINES} more coverage change(s))")
+                display_gaps.append(("entry_cap_exceeded", "coverage", len(cov_items) - BRIEFING_MAX_COVERAGE_LINES))
     # M7/M10: For cross-version body-changing re-adoption (e.g. v9 -> v11), compute a deterministic, bounded
     # display-only old/new structural diff so changed commands, execution identities, and top-level fields are
     # inspectable and cryptographically bound in the briefing, distinct from the authoritative version_bump diff!
@@ -11410,6 +11472,12 @@ def _render_change_briefing_ex(
         and baseline_goal is not None
         and int(baseline_goal.get("schema_version", goal_sv)) != goal_sv
     ):
+        # `summary_lines` are the human digest of this scope: values are shortened to 120 chars (`_short_ro_repr`) and a modified
+        # entry shows at most six changed fields. The structured `readoption_scope` below carries every displayed value up to
+        # `max_ro_val_chars` (512 serialized chars), every changed field, at most `max_ro_entries` entries and `max_ro_bytes`
+        # in total. The N6/E10 verdict (`readoption_omitted` / `readoption_truncated`) is a statement about THAT structured
+        # scope, so a surface that renders only `summary_lines` is not showing what the pin certifies: every trusted
+        # presentation must render `readoption_scope` (it is the document `briefing_sha256` binds).
         max_ro_entries = 64
         max_ro_bytes = 32 * 1024
         max_ro_val_chars = 512
@@ -11872,6 +11940,63 @@ def _preview_temp_parent(abs_state: Path) -> Path:
     )
 
 
+def _propose_diff_and_ceremony_class(
+    abs_state: Path,
+    vc: _VerifiedRelease,
+    *,
+    baseline_goal: dict[str, Any] | None,
+    is_readoption: bool,
+) -> tuple[dict[str, Any] | None, str]:
+    """Authoritative diff + ceremony class for a proposal (shared by the pinned read-only preflight and the main path)."""
+    if baseline_goal is None:
+        return None, "baseline"
+    if is_readoption:
+        if vc.goal_doc["schema_version"] < baseline_goal["schema_version"]:
+            raise DeviceValidateError(
+                "REFUSED: downward schema_version during re-adoption",
+                code="downward_version_bump",
+            )
+        try:
+            return _AE.compute_authoritative_diff(baseline_goal, vc.goal_doc, vc.cfg.host_key), "baseline"
+        except _AE.EnforcementError as exc:
+            raise _map_enforcement_error(exc) from exc
+    try:
+        diff = _AE.compute_authoritative_diff(baseline_goal, vc.goal_doc, vc.cfg.host_key)
+        ceremony_class, _classes = _AE.analyze_diff_classes(
+            diff,
+            baseline_goal=baseline_goal,
+            proposed_goal=vc.goal_doc,
+            pw_dir_resolver=_default_pw_dir_resolver,
+            extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
+        )
+    except _AE.EnforcementError as exc:
+        raise _map_enforcement_error(exc) from exc
+    return diff, ceremony_class
+
+
+def _materialize_v11_quarantine(abs_state: Path, release_dir: Path, vc: _VerifiedRelease) -> _VerifiedRelease:
+    """Persist the quarantine copy of a release that was first verified with `write_quarantine=False` (#204 read-only preflight)."""
+    if vc.v11_quarantined is None:
+        return vc
+    try:
+        goal_pre = _TUF.parse_canonical_json_bytes(vc.goal_bytes, label="goal.json")
+        quarantined = _get_v11_stage4().verify_and_quarantine_v11_targets(
+            abs_state,
+            release_dir,
+            goal_pre,
+            vc.verified.targets,
+            goal_raw=vc.goal_bytes,
+            write_quarantine=True,
+        )
+    except _TUF.TufReleaseError as exc:
+        raise DeviceValidateError(str(exc), code="schema_invalid") from exc
+    except DeviceValidateError:
+        raise
+    except Exception as exc:
+        raise _map_v11_stage4_error(exc) from exc
+    return dataclasses.replace(vc, v11_quarantined=quarantined)
+
+
 def _propose_or_preview_release(
     abs_state: Path,
     *,
@@ -11924,7 +12049,9 @@ def _propose_or_preview_release(
                 revoked_versions=revoked_versions,
                 current_time=current_time,
                 enforce_push_only_consent=False,
-                write_quarantine=not preview_only,
+                # N6/E10 (#204): a pinned device decides display completeness BEFORE any durable write, so its refusal
+                # path creates no quarantine copy (a proposal never commits; accept re-verifies and quarantines itself).
+                write_quarantine=not preview_only and not cfg_pre.require_complete_display,
                 bootstrap_root_bytes=bootstrap_root_bytes,
             )
 
@@ -11960,6 +12087,23 @@ def _propose_or_preview_release(
             baseline_sha = _AE.canonical_sha256(baseline_goal) if baseline_goal is not None else None
 
             has_approval_store = enrolled_or_consented or _is_approval_store_present(abs_state)
+            if vc.cfg.require_complete_display and not host_content_identical:
+                # N6/E10 (#204): read-only pinned preflight. It runs before the approval store is opened, resumed or
+                # provisioned, before the independent rollback witness is touched and before any nonce is issued, so a
+                # refused proposal leaves approval state, the external witness and quarantine untouched.
+                _pf_diff, _pf_class = _propose_diff_and_ceremony_class(
+                    abs_state, vc, baseline_goal=baseline_goal, is_readoption=is_readoption
+                )
+                _pf_updates_owners = _will_update_pinned_owners(vc, is_readoption=is_readoption, is_per_change=True)
+                _pf_doc, _pf_sha, _pf_completeness = _render_change_briefing_ex(
+                    vc,
+                    baseline_goal=baseline_goal,
+                    diff=_pf_diff,
+                    ceremony_class=_pf_class,
+                    is_readoption=is_readoption,
+                    updates_recovery_owners=_pf_updates_owners,
+                )
+                _require_complete_display(vc.cfg, _pf_completeness, what="propose / preview of this release")
             if has_approval_store:
                 store = _open_approval_store(
                     abs_state,
@@ -12066,32 +12210,9 @@ def _propose_or_preview_release(
                             code="initial_domains_mismatch",
                         )
 
-            if baseline_goal is None:
-                diff = None
-                ceremony_class = "baseline"
-            elif is_readoption:
-                if vc.goal_doc["schema_version"] < baseline_goal["schema_version"]:
-                    raise DeviceValidateError(
-                        "REFUSED: downward schema_version during re-adoption",
-                        code="downward_version_bump",
-                    )
-                try:
-                    diff = _AE.compute_authoritative_diff(baseline_goal, vc.goal_doc, vc.cfg.host_key)
-                except _AE.EnforcementError as exc:
-                    raise _map_enforcement_error(exc) from exc
-                ceremony_class = "baseline"
-            else:
-                try:
-                    diff = _AE.compute_authoritative_diff(baseline_goal, vc.goal_doc, vc.cfg.host_key)
-                    ceremony_class, _classes = _AE.analyze_diff_classes(
-                        diff,
-                        baseline_goal=baseline_goal,
-                        proposed_goal=vc.goal_doc,
-                        pw_dir_resolver=_default_pw_dir_resolver,
-                        extra_state_dirs=_state_dir_extra_paths(abs_state, vc.cfg),
-                    )
-                except _AE.EnforcementError as exc:
-                    raise _map_enforcement_error(exc) from exc
+            diff, ceremony_class = _propose_diff_and_ceremony_class(
+                abs_state, vc, baseline_goal=baseline_goal, is_readoption=is_readoption
+            )
 
             if not preview_only and not (enrolled_or_consented or _is_approval_store_present(abs_state)):
                 store = _open_approval_store(
@@ -12302,6 +12423,9 @@ def accept_release(
                     revoked_versions=revoked_versions,
                     current_time=verify_time,
                     enforce_push_only_consent=False,
+                    # N6/E10 (#204): on a pinned device the quarantine copy is only persisted after the display-completeness
+                    # gates pass (`_materialize_v11_quarantine` below), so a refusal writes nothing under quarantine/.
+                    write_quarantine=not cfg_pre.require_complete_display,
                 )
                 try:
                     rec_doc = _AE.parse_strict_json(record_bytes)
@@ -12346,6 +12470,8 @@ def accept_release(
                 snap_before = _check_approval_parity(store, vc.prior_goal_doc, current_hwm=vc.prev_hwm, allow_pending=False)
 
                 authoritative_diff: dict[str, Any] | None = None
+                # N6/E10 (#204): `briefing_sha256` of the complete display the device itself verified for this accept.
+                display_evidence_sha: str | None = None
                 if vc.prior_goal_doc is not None:
                     try:
                         authoritative_diff = _AE.compute_authoritative_diff(
@@ -12416,6 +12542,7 @@ def accept_release(
                         # `briefing_sha256` matches the (abbreviated) briefing bytes. Rejecting is always allowed.
                         if rec_shape["verdict"] == "accept":
                             _require_complete_display(vc.cfg, exp_completeness, what="accept of this release")
+                            display_evidence_sha = expected_briefing_sha
                         # R9 H2: Check anchored release_binding mode (`is_readoption` & `updates_recovery_owners`),
                         # then signed `briefing_sha256`, then full release identity BEFORE reservation!
                         out_nonces = snap_before.get("outstanding_nonces", {})
@@ -12461,8 +12588,11 @@ def accept_release(
 
                 # R4 H4: standing-application with display_confirmed=True MUST bind exact verified briefing_sha256!
                 standing_display_binding: dict[str, Any] | None = None
-                if record_kind == "standing-application" and display_confirmed:
-                    if not isinstance(briefing_sha256, str) or not _AE.SHA256_RE.match(briefing_sha256):
+                # N6/E10 (#204): a pinned device computes the verdict for EVERY standing application, confirmed or not, so
+                # neither an immediate standing approval nor an unconfirmed hold-window creation can advance marks,
+                # pending holds, the witness or the generation on an incomplete display.
+                if record_kind == "standing-application" and (display_confirmed or vc.cfg.require_complete_display):
+                    if display_confirmed and (not isinstance(briefing_sha256, str) or not _AE.SHA256_RE.match(briefing_sha256)):
                         raise DeviceValidateError(
                             "REFUSED: accept --display-confirmed requires --briefing-sha256 matching this release's authoritative briefing",
                             code="usage_error",
@@ -12489,13 +12619,24 @@ def accept_release(
                         diff=authoritative_diff,
                         ceremony_class=st_cc,
                     )
-                    _require_complete_display(vc.cfg, st_completeness, what="standing display confirmation")
-                    if not hmac.compare_digest(briefing_sha256, exp_st_brief_sha):
-                        raise DeviceValidateError(
-                            "REFUSED: acknowledged briefing_sha256 does not match authoritative briefing for this held release",
-                            code="briefing_sha256_mismatch",
-                        )
-                    standing_display_binding = _build_hold_display_binding(vc, briefing_sha256=exp_st_brief_sha)
+                    _require_complete_display(
+                        vc.cfg,
+                        st_completeness,
+                        what="standing display confirmation" if display_confirmed else "standing application",
+                    )
+                    display_evidence_sha = exp_st_brief_sha
+                    if display_confirmed:
+                        if not hmac.compare_digest(str(briefing_sha256), exp_st_brief_sha):
+                            raise DeviceValidateError(
+                                "REFUSED: acknowledged briefing_sha256 does not match authoritative briefing for this held release",
+                                code="briefing_sha256_mismatch",
+                            )
+                        standing_display_binding = _build_hold_display_binding(vc, briefing_sha256=exp_st_brief_sha)
+
+                if vc.cfg.require_complete_display:
+                    vc = _materialize_v11_quarantine(abs_state, release_dir, vc)
+                    if display_evidence_sha is not None:
+                        vc = dataclasses.replace(vc, display_complete_briefing_sha256=display_evidence_sha)
 
                 # R12 M2 + R6 M4 + R5 M5: Preflight serialized anchor witness size ONLY for file-backed anchor BEFORE reservation!
                 owners_for_budget = _extract_owners_for_authority_pin(vc.cfg, vc.goal_doc)
@@ -12670,7 +12811,7 @@ def accept_release(
                 except _AE.EnforcementError as exc:
                     raise _map_enforcement_error(exc) from exc
             except DeviceValidateError as err:
-                if record_rejects and err.code not in ("lock_timeout", "usage_error"):
+                if record_rejects and err.code not in _REJECTION_LOG_EXEMPT_CODES:
                     _record_rejection(abs_state, err=err, now=current_time)
                 raise
             except OSError as exc:
@@ -12852,7 +12993,7 @@ def enroll_standing_grant(
                 "grant_state": receipt.grant_state,
             }
         except DeviceValidateError as err:
-            if record_rejects and err.code not in ("lock_timeout", "usage_error"):
+            if record_rejects and err.code not in _REJECTION_LOG_EXEMPT_CODES:
                 _record_rejection(abs_state, err=err, now=current_time)
             raise
 
@@ -13144,6 +13285,7 @@ def complete_hold_for_device(
                     revoked_versions=revoked_versions,
                     current_time=verify_time,
                     enforce_push_only_consent=False,
+                    write_quarantine=not cfg_pre.require_complete_display,
                 )
                 # E4 re-check under the lock against the config the verified release actually loaded (closes the pre-lock TOCTOU window).
                 _require_standing_grants_allowed(vc.cfg, what="hold-window completion")
@@ -13188,6 +13330,9 @@ def complete_hold_for_device(
                     briefing_format_version=2,
                 )
                 _require_complete_display(vc.cfg, hold_done_completeness, what="hold completion")
+                if vc.cfg.require_complete_display:
+                    vc = _materialize_v11_quarantine(abs_state, release_dir, vc)
+                    vc = dataclasses.replace(vc, display_complete_briefing_sha256=expected_briefing_sha_v2)
                 expected_display_binding = _build_hold_display_binding(
                     vc,
                     briefing_sha256=expected_briefing_sha_v2,
@@ -13333,7 +13478,7 @@ def complete_hold_for_device(
                     "effective_mode": app_res.effective_mode,
                 }
             except DeviceValidateError as err:
-                if record_rejects and err.code not in ("lock_timeout", "usage_error"):
+                if record_rejects and err.code not in _REJECTION_LOG_EXEMPT_CODES:
                     _record_rejection(abs_state, err=err, now=current_time)
                 raise
 
@@ -13566,7 +13711,7 @@ def refresh_metadata_for_device(
                     committed["status"] = "metadata_advanced"
                 return committed
             except DeviceValidateError as err:
-                if record_rejects and err.code not in ("lock_timeout", "usage_error"):
+                if record_rejects and err.code not in _REJECTION_LOG_EXEMPT_CODES:
                     _record_rejection(abs_state, err=err, now=current_time)
                 raise
 
@@ -17630,6 +17775,16 @@ def apply_v11_user_state(
             raise DeviceValidateError(
                 f"REFUSED: apply-user requires active Schema v11 generation (got v{goal_doc.get('schema_version')})",
                 code="unsupported_schema_version",
+            )
+        if cfg.require_complete_display and meta.display_complete_briefing_sha256 is None:
+            # N6/E10 (#204): the active generation must carry the device's own evidence that the transition that produced
+            # it was accepted against a COMPLETE display. A generation accepted before the pin took effect (or by any path
+            # that did not verify completeness) is refused; it is never compared with itself.
+            raise DeviceValidateError(
+                "REFUSED: this device pins require_complete_display but the active generation carries no verified "
+                "complete-display evidence; re-propose and accept the release under the pin",
+                code="display_incomplete",
+                details={"display_incomplete_reasons": ["generation:display_evidence_missing"]},
             )
         # Step 9 "approved equals applied" gate before actuating user entries on consented/enrolled devices.
         witness_state = _inspect_independent_witness_state(

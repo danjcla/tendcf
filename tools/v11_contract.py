@@ -1591,7 +1591,11 @@ class DisplayCompleteness:
 
     @classmethod
     def of(cls, gaps: Any = ()) -> "DisplayCompleteness":
-        """Aggregate `(code, scope, count)` triples or `DisplayGap`s (zero counts dropped) into canonical form."""
+        """Aggregate `(code, scope, count)` triples or `DisplayGap`s into canonical form.
+
+        Duplicate `(code, scope)` pairs are summed (capped at `DISPLAY_GAP_MAX_COUNT`). A zero, negative, non-integer or
+        out-of-range count is NOT dropped: `DisplayGap` raises `DisplayCompletenessError` (fail closed).
+        """
         totals: dict[tuple[str, str], int] = {}
         for item in gaps:
             gap = item if isinstance(item, DisplayGap) else DisplayGap(*item)

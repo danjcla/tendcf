@@ -1872,6 +1872,12 @@ def _format_unified_diff_bounded_ex(
         raw_m = msg.encode("utf-8")
         if len(raw_m) > cap:
             return "", 0, cap_gap
+        if truncated is None and (
+            (old_bytes is None and new_bytes == b"") or (old_bytes == b"" and new_bytes is None)
+        ):
+            # Adding or removing a zero-byte file: the message states 100% of the change (there are no bytes to show), so
+            # it is a complete display. Non-empty inputs whose rendered lines merely collide stay `content_digest_only`.
+            return msg, len(raw_m), None
         return msg, len(raw_m), (truncated or _V11C.GAP_CONTENT_DIGEST_ONLY)
 
     rendered = "\n".join(collected)
@@ -2090,17 +2096,23 @@ def render_v11_briefing_annotations(
         for dom_name in sorted(diff["hunks"].keys()):
             kinds = diff["hunks"][dom_name]
             if not isinstance(kinds, Mapping):
+                display_gaps.append((_V11C.GAP_ENTRY_NON_RENDERABLE, "hunks", 1))
                 continue
-            for fpath, hunk in sorted((kinds.get("file") or {}).items()):
-                if isinstance(hunk, Mapping):
-                    file_targets.append((dom_name, fpath, hunk.get("old"), hunk.get("new")))
-                else:
-                    display_gaps.append((_V11C.GAP_ENTRY_NON_RENDERABLE, "file", 1))
-            for tid, hunk in sorted((kinds.get("artifact-tree") or {}).items()):
-                if isinstance(hunk, Mapping):
-                    tree_targets.append((dom_name, tid, hunk.get("old"), hunk.get("new")))
-                else:
-                    display_gaps.append((_V11C.GAP_ENTRY_NON_RENDERABLE, "tree", 1))
+            for bucket_name, gap_scope, target_list in (
+                ("file", "file", file_targets),
+                ("artifact-tree", "tree", tree_targets),
+            ):
+                bucket = kinds.get(bucket_name)
+                if bucket is None:
+                    continue
+                if not isinstance(bucket, Mapping):
+                    display_gaps.append((_V11C.GAP_ENTRY_NON_RENDERABLE, gap_scope, 1))
+                    continue
+                for ident, hunk in sorted(bucket.items()):
+                    if isinstance(hunk, Mapping):
+                        target_list.append((dom_name, ident, hunk.get("old"), hunk.get("new")))
+                    else:
+                        display_gaps.append((_V11C.GAP_ENTRY_NON_RENDERABLE, gap_scope, 1))
     else:
         for dom_name in sorted(prop_domains.keys()):
             if dom_name == "device-trust":
@@ -2214,7 +2226,9 @@ def render_v11_briefing_annotations(
             t_total += 1
             o_kind = o_ent[0] if o_ent is not None else "absent"
             n_kind = n_ent[0] if n_ent is not None else "absent"
-            if o_kind == "dir" or n_kind == "dir":
+            # `dir <-> file` is NOT a pure directory change: the file side's bytes are content that must be shown (or recorded as
+            # a typed gap) like any other file, so only `absent|dir -> absent|dir` takes the one-line directory branch.
+            if (o_kind == "dir" or n_kind == "dir") and o_kind != "file" and n_kind != "file":
                 o_desc = f"{o_kind}({oct(o_ent[1])})" if o_ent is not None else "absent"
                 n_desc = f"{n_kind}({oct(n_ent[1])})" if n_ent is not None else "absent"
                 msg = f"dir-change {tid}/{rel}: {o_desc} -> {n_desc}"
@@ -2227,8 +2241,21 @@ def render_v11_briefing_annotations(
                     t_omitted += 1
                     display_gaps.append((_V11C.GAP_DIFF_BUDGET_EXHAUSTED, "tree", 1))
                 continue
-            # Both absent/file (at least one is "file"). Check mode-only change on identical content!
-            if o_ent is not None and n_ent is not None and o_ent[2] == n_ent[2] and o_ent[3] == n_ent[3]:
+            # At least one side is a "file" (the other is absent, a file, or a directory being replaced by / replacing it).
+            kind_change = o_kind != n_kind and "dir" in (o_kind, n_kind)
+            kind_prefix = ""
+            if kind_change:
+                o_kd = f"{o_kind}({oct(o_ent[1])})" if o_ent is not None else "absent"
+                n_kd = f"{n_kind}({oct(n_ent[1])})" if n_ent is not None else "absent"
+                kind_prefix = f"# kind-change {tid}/{rel}: {o_kd} -> {n_kd}\n"
+            # Check mode-only change on identical content!
+            if (
+                not kind_change
+                and o_ent is not None
+                and n_ent is not None
+                and o_ent[2] == n_ent[2]
+                and o_ent[3] == n_ent[3]
+            ):
                 msg = f"mode-change {tid}/{rel}: {oct(o_ent[1])} -> {oct(n_ent[1])}"
                 mb = len(msg.encode("utf-8"))
                 if mb <= budget:
@@ -2240,12 +2267,22 @@ def render_v11_briefing_annotations(
                     display_gaps.append((_V11C.GAP_DIFF_BUDGET_EXHAUSTED, "tree", 1))
                 continue
             mode_note = ""
-            if o_ent is not None and n_ent is not None and o_ent[1] != n_ent[1]:
+            if not kind_change and o_ent is not None and n_ent is not None and o_ent[1] != n_ent[1]:
                 mode_note = f" [mode {oct(o_ent[1])} -> {oct(n_ent[1])}]"
-            if (o_ent is not None and o_ent[4] is None) or (n_ent is not None and n_ent[4] is None):
-                o_d = f"{o_ent[2]}B {oct(o_ent[1])} sha256:{o_ent[3][:12]}" if o_ent else "absent"
-                n_d = f"{n_ent[2]}B {oct(n_ent[1])} sha256:{n_ent[3][:12]}" if n_ent else "absent"
-                msg = f"large-file {tid}/{rel}: {o_d} -> {n_d}"
+            if (o_kind == "file" and o_ent is not None and o_ent[4] is None) or (
+                n_kind == "file" and n_ent is not None and n_ent[4] is None
+            ):
+                o_d = (
+                    f"{o_ent[2]}B {oct(o_ent[1])} sha256:{o_ent[3][:12]}"
+                    if o_ent is not None and o_kind == "file"
+                    else (f"dir({oct(o_ent[1])})" if o_ent is not None else "absent")
+                )
+                n_d = (
+                    f"{n_ent[2]}B {oct(n_ent[1])} sha256:{n_ent[3][:12]}"
+                    if n_ent is not None and n_kind == "file"
+                    else (f"dir({oct(n_ent[1])})" if n_ent is not None else "absent")
+                )
+                msg = f"{kind_prefix}large-file {tid}/{rel}: {o_d} -> {n_d}"
                 mb = len(msg.encode("utf-8"))
                 if mb <= budget:
                     budget -= mb
@@ -2257,9 +2294,11 @@ def render_v11_briefing_annotations(
                     t_omitted += 1
                     display_gaps.append((_V11C.GAP_DIFF_BUDGET_EXHAUSTED, "tree", 1))
                 continue
-            ob = o_ent[4] if o_ent is not None else None
-            nb = n_ent[4] if n_ent is not None else None
-            mode_prefix = (f"# mode-change {tid}/{rel}: {oct(o_ent[1])} -> {oct(n_ent[1])}\n" if mode_note else "")
+            ob = o_ent[4] if o_ent is not None and o_kind == "file" else None
+            nb = n_ent[4] if n_ent is not None and n_kind == "file" else None
+            mode_prefix = kind_prefix + (
+                f"# mode-change {tid}/{rel}: {oct(o_ent[1])} -> {oct(n_ent[1])}\n" if mode_note else ""
+            )
             prefix_b = len(mode_prefix.encode("utf-8"))
             eff_budget = budget - prefix_b if mode_prefix else budget
             rendered, used, gap_code = _format_unified_diff_bounded_ex(

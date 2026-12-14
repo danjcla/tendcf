@@ -18,8 +18,10 @@ import copy
 import importlib.util
 import io
 import json
+import contextlib
 import os
 import shutil
+import subprocess
 import sys
 import tarfile
 import types
@@ -69,14 +71,17 @@ def _sha(raw: bytes) -> str:
     return _H._sha256_pref(raw)
 
 
-def _core_snapshot(state: Path) -> dict[str, tuple[Any, ...]]:
-    """Snapshot of the authority-bearing state: approval store (nonces / replay), HWM, current pointer, generations.
+def _core_snapshot(state: Path, anchor: Path | None = None) -> dict[str, tuple[Any, ...]]:
+    """Byte-exact snapshot of EVERYTHING a display-incomplete refusal must leave alone.
 
-    A refused propose may stage verified content under quarantine and a refused accept records a rejection under
-    `rejects/`; neither may touch the approval store, the high-water mark or the active generation.
+    The whole state directory (approval store, `consent-enrolled.json`, HWM, `current`, generations, `quarantine/`,
+    `rejects/`, projection, config) plus the independent rollback-anchor directory (witness). Only `staging/` is excluded:
+    it is the per-call temporary unpack area that every call creates and removes itself.
     """
-    keep = ("approval", "hwm.json", "current", "gen")
-    return {k: v for k, v in _U._snapshot(state).items() if k.split("/", 1)[0] in keep}
+    snap = {k: v for k, v in _U._snapshot(state).items() if k.split("/", 1)[0] != "staging"}
+    if anchor is not None:
+        snap.update({f"anchor:{k}": v for k, v in _U._snapshot(anchor.parent).items()})
+    return snap
 
 
 # ---------------------------------------------------------------------------
@@ -313,6 +318,23 @@ class TestStage4AnnotationVerdict(unittest.TestCase):
         ann_o, _ = self._render(files={"huge.txt": b"z" * (_V11S4.MAX_DIFF_INPUT_BYTES + 1)})
         self.assertEqual(_DC.from_doc(ann_o["display_completeness"]).reason_codes(), ("file:content_oversized",))
 
+    def test_first_adoption_content_in_a_not_yet_migrated_domain_is_rendered_and_gapped(self) -> None:
+        # stage4 renders every proposed domain's file content on first adoption (not only the managed ones).
+        goal = lambda raw: _H._build_v11_goal(  # noqa: E731
+            policy_tar_bytes=self.pol,
+            files={os.fspath(self.home / "nym.dat"): self._file_entry(raw)},
+            domain_coverage="not-yet-migrated",
+        )
+        ok = _V11S4.render_v11_briefing_annotations(
+            self.state, baseline_goal=None, proposed_goal=goal(b"text\n"), diff=None, ledger_rows=[]
+        )[0]
+        self.assertEqual(ok["display_completeness"], {"complete": True, "reasons": []})
+        self.assertIn("nym.dat", json.dumps(ok["file_diffs"]))
+        ann = _V11S4.render_v11_briefing_annotations(
+            self.state, baseline_goal=None, proposed_goal=goal(b"\xff\xfe\x00 binary"), diff=None, ledger_rows=[]
+        )[0]
+        self.assertEqual(_DC.from_doc(ann["display_completeness"]).reason_codes(), ("file:content_binary",))
+
     def test_128_kib_total_budget_boundary_with_real_constants(self) -> None:
         self.assertEqual(_V11S4.MAX_BRIEFING_TOTAL_DIFF_BYTES, 128 * 1024)
         # 190 lines of 100 bytes: the 16 KiB per-file byte cap binds before the 200-line cap. Each diff uses at most
@@ -414,6 +436,160 @@ class TestStage4AnnotationVerdict(unittest.TestCase):
         self.assertEqual(dc.reason_codes(), ("hunks:entry_cap_exceeded", "readoption:readoption_omitted"))
         self.assertTrue(ann["briefing_truncated"])
         self.assertTrue(any("briefing-incomplete" in ln for ln in summary), summary)
+
+
+def _mk_tar(members: list[tuple[str, str, int, bytes]]) -> bytes:
+    """USTAR archive of `(name, "file"|"dir", mode, data)` members (directories carry no data)."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+        for name, kind, mode, data in members:
+            ti = tarfile.TarInfo(name=name)
+            ti.mode = mode
+            if kind == "dir":
+                ti.type = tarfile.DIRTYPE
+                tf.addfile(ti)
+            else:
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+    return buf.getvalue()
+
+
+class TestStage4FidelityRound2(unittest.TestCase):
+    """Round-2 review items: dir<->file tree replacement, zero-byte files, digest-only collisions, malformed buckets."""
+
+    def setUp(self) -> None:
+        td, self.root = _tmp_root()
+        self.addCleanup(td.cleanup)
+        self.state = self.root / "state"
+        self.state.mkdir(mode=0o700)
+        (self.state / "blobs").mkdir(mode=0o700)
+        (self.state / "trees").mkdir(mode=0o700)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.pol = _H._build_tar({"promises.cf": (0o644, b"# ok\n")}, prefix="policy/")
+
+    # -- files -------------------------------------------------------------------------------------------------------
+    def _file_entry(self, raw: bytes | None) -> dict[str, Any]:
+        if raw is None:
+            return {"state": "absent"}
+        sha = _sha(raw)
+        (self.state / "blobs" / f"sha256-{sha.split(':', 1)[1]}").write_bytes(raw)
+        return {
+            "state": "present",
+            "bundle": "dotfiles",
+            "owner": CUR_USER,
+            "group": CUR_GROUP,
+            "mode": "0644",
+            "conflict_policy": "refuse",
+            "content": {"blob": {"sha256": sha, "size_bytes": len(raw)}},
+        }
+
+    def _file_change(self, old: bytes | None, new: bytes | None) -> tuple[dict[str, Any], list[str]]:
+        path = os.fspath(self.home / "target.txt")
+        old_e, new_e = self._file_entry(old), self._file_entry(new)
+        g_old = _H._build_v11_goal(policy_tar_bytes=self.pol, files={path: old_e} if old is not None else None)
+        g_new = _H._build_v11_goal(policy_tar_bytes=self.pol, files={path: new_e} if new is not None else None)
+        diff = {"hunks": {"dotfiles": {"file": {path: {"old": old_e, "new": new_e}}}}}
+        return _V11S4.render_v11_briefing_annotations(
+            self.state, baseline_goal=g_old, proposed_goal=g_new, diff=diff, ledger_rows=[]
+        )
+
+    def test_zero_byte_file_add_and_remove_are_complete(self) -> None:
+        for label, old, new in (("add", None, b""), ("remove", b"", None)):
+            ann, summary = self._file_change(old, new)
+            self.assertEqual(ann["display_completeness"], {"complete": True, "reasons": []}, label)
+            self.assertTrue(any("0B" in line or "file-diff" in line for line in summary), (label, summary))
+            self.assertIn("0B sha256:e3b0c44298fc", "".join(ann["file_diffs"].values()), label)
+
+    def test_zero_byte_file_in_a_tree_add_and_remove_are_complete(self) -> None:
+        with_empty = _mk_tar([("keep.txt", "file", 0o644, b"k\n"), ("empty", "file", 0o644, b"")])
+        without = _mk_tar([("keep.txt", "file", 0o644, b"k\n")])
+        for label, old_t, new_t in (("add", without, with_empty), ("remove", with_empty, without)):
+            ann, _ = self._tree_change(old_t, new_t)
+            self.assertEqual(ann["display_completeness"], {"complete": True, "reasons": []}, label)
+            self.assertEqual(ann["tree_diff_stats"]["dotfiles/sk"]["total_changed"], 1, label)
+
+    def test_non_empty_line_collisions_stay_digest_only(self) -> None:
+        # `b"foo\r\n"` renders as `foo<CRLF>\n`: it collides with a literal `foo<CRLF>` line, so the line diff is empty
+        ann, _ = self._file_change(b"foo\r\n", b"foo<CRLF>\n")
+        self.assertEqual(_DC.from_doc(ann["display_completeness"]).reason_codes(), ("file:content_digest_only",))
+        # ... and an empty -> empty-line-equivalent non-empty pair is never mistaken for the zero-byte rule
+        ann2, _ = self._file_change(b"", b"\n")
+        self.assertTrue(_DC.from_doc(ann2["display_completeness"]).complete)  # a real `+` line is shown
+
+    # -- trees -------------------------------------------------------------------------------------------------------
+    def _tree_change(self, old_tar: bytes, new_tar: bytes) -> tuple[dict[str, Any], list[str]]:
+        entries = {}
+        for tid, tar in (("old", old_tar), ("new", new_tar)):
+            tsha = _sha(tar)
+            (self.state / "trees" / f"sha256-{tsha.split(':', 1)[1]}.tar").write_bytes(tar)
+            entries[tid] = {"state": "present", "sha256": tsha, "file_count": 1, "total_bytes": len(tar)}
+        g_old = _H._build_v11_goal(policy_tar_bytes=self.pol, trees={"sk": entries["old"]})
+        g_new = _H._build_v11_goal(policy_tar_bytes=self.pol, trees={"sk": entries["new"]})
+        diff = {"hunks": {"dotfiles": {"artifact-tree": {"sk": {"old": entries["old"], "new": entries["new"]}}}}}
+        return _V11S4.render_v11_briefing_annotations(
+            self.state, baseline_goal=g_old, proposed_goal=g_new, diff=diff, ledger_rows=[]
+        )
+
+    def _kind_change(self, payload: bytes) -> tuple[tuple[dict[str, Any], list[str]], tuple[dict[str, Any], list[str]]]:
+        as_dir = _mk_tar([("keep.txt", "file", 0o644, b"k\n"), ("foo", "dir", 0o755, b"")])
+        as_file = _mk_tar([("keep.txt", "file", 0o644, b"k\n"), ("foo", "file", 0o755, payload)])
+        return self._tree_change(as_dir, as_file), self._tree_change(as_file, as_dir)
+
+    def test_dir_to_file_and_file_to_dir_show_the_file_content(self) -> None:
+        d2f, f2d = self._kind_change(b"#!/bin/sh\necho smuggled\n")
+        for label, (ann, _summary), header in (
+            ("dir->file", d2f, "# kind-change sk/foo: dir(0o555) -> file(0o555)"),  # modes are normalized to 0o444/0o555
+            ("file->dir", f2d, "# kind-change sk/foo: file(0o555) -> dir(0o555)"),
+        ):
+            self.assertEqual(ann["display_completeness"], {"complete": True, "reasons": []}, label)
+            shown = ann["tree_diffs"]["dotfiles/sk"]["foo"]
+            self.assertIn(header, shown, label)
+            self.assertIn("echo smuggled", shown, label)  # the file side's bytes are actually displayed
+            self.assertEqual(ann["tree_diff_stats"]["dotfiles/sk"]["total_changed"], 1, label)
+
+    def test_dir_to_file_and_file_to_dir_record_typed_gaps_for_binary_and_oversized_content(self) -> None:
+        for label, payload, reason in (
+            ("binary", b"\xff\xfe\x00 binary", "tree:content_binary"),
+            ("oversized", b"q" * (_V11S4.MAX_DIFF_INPUT_BYTES + 1), "tree:content_oversized"),
+            ("long", _lines(300), "tree:diff_lines_cap"),
+        ):
+            (d2f, _s1), (f2d, _s2) = self._kind_change(payload)
+            self.assertEqual(_DC.from_doc(d2f["display_completeness"]).reason_codes(), (reason,), f"{label} dir->file")
+            self.assertEqual(_DC.from_doc(f2d["display_completeness"]).reason_codes(), (reason,), f"{label} file->dir")
+
+    def test_pure_directory_changes_still_use_the_one_line_form_and_stay_complete(self) -> None:
+        base = _mk_tar([("keep.txt", "file", 0o644, b"k\n")])
+        with_dir = _mk_tar([("keep.txt", "file", 0o644, b"k\n"), ("newdir", "dir", 0o755, b"")])
+        for label, old_t, new_t in (("absent->dir", base, with_dir), ("dir->absent", with_dir, base)):
+            ann, _ = self._tree_change(old_t, new_t)
+            self.assertTrue(_DC.from_doc(ann["display_completeness"]).complete, label)
+            self.assertIn("dir-change sk/newdir", ann["tree_diffs"]["dotfiles/sk"]["newdir"], label)
+
+    def test_kind_change_header_omitted_by_an_exhausted_budget_is_a_gap(self) -> None:
+        (d2f, _s), _other = self._kind_change(b"payload\n")
+        self.assertTrue(_DC.from_doc(d2f["display_completeness"]).complete)
+        with mock.patch.object(_V11S4, "MAX_BRIEFING_TOTAL_DIFF_BYTES", 8):
+            (tight, _s2), _o2 = self._kind_change(b"payload\n")
+        self.assertFalse(_DC.from_doc(tight["display_completeness"]).complete)
+
+    # -- malformed diff buckets --------------------------------------------------------------------------------------
+    def test_malformed_outer_buckets_record_non_renderable_gaps_instead_of_raising(self) -> None:
+        goal = _H._build_v11_goal(policy_tar_bytes=self.pol)
+
+        def verdict(hunks: Any) -> tuple[str, ...]:
+            ann, _ = _V11S4.render_v11_briefing_annotations(
+                self.state, baseline_goal=goal, proposed_goal=goal, diff={"hunks": hunks}, ledger_rows=[]
+            )
+            return _DC.from_doc(ann["display_completeness"]).reason_codes()
+
+        self.assertEqual(verdict({"dotfiles": "oops"}), ("hunks:entry_non_renderable",))
+        self.assertEqual(verdict({"dotfiles": {"file": ["x"]}}), ("file:entry_non_renderable",))
+        self.assertEqual(verdict({"dotfiles": {"file": "x"}}), ("file:entry_non_renderable",))
+        self.assertEqual(verdict({"dotfiles": {"artifact-tree": ["x"]}}), ("tree:entry_non_renderable",))
+        self.assertEqual(verdict({"dotfiles": {"artifact-tree": {"t": "oops"}}}), ("tree:entry_non_renderable",))
+        self.assertEqual(verdict({"dotfiles": {"file": {"/h/f": "oops"}}}), ("file:entry_non_renderable",))
+        self.assertEqual(verdict({"dotfiles": {"file": None, "artifact-tree": None}}), ())  # absent buckets are simply empty
 
 
 # ---------------------------------------------------------------------------
@@ -556,11 +732,97 @@ class TestRendererBudgets(unittest.TestCase):
         self.assertEqual(dc_val.to_doc()["reasons"], [{"code": "readoption_truncated", "count": 1, "scope": "readoption"}])
         self.assertTrue(doc_val["readoption_scope"]["truncated"])
 
+    def test_readoption_value_bound_is_exactly_512_serialized_characters(self) -> None:
+        # the bound applies to the JSON-serialized value: a string of n characters serializes to n + 2 (the quotes)
+        _d, _s, dc512 = self._readoption(1, value="v" * 510)
+        self.assertTrue(dc512.complete, dc512.reason_codes())
+        doc513, _s, dc513 = self._readoption(1, value="v" * 511)
+        self.assertEqual(dc513.to_doc()["reasons"], [{"code": "readoption_truncated", "count": 1, "scope": "readoption"}])
+        shown = doc513["readoption_scope"]["entry_changes"][0]["changed_fields"]["note"]["new"]
+        self.assertEqual((shown["truncated"], shown["length"], len(shown["preview"])), (True, 513, 512))
+
+    def test_readoption_summary_lines_abbreviate_but_the_bound_structured_scope_carries_the_values(self) -> None:
+        # `summary_lines` shorten values to 120 chars; the verdict is a statement about the structured `readoption_scope`,
+        # which is the document `briefing_sha256` binds and which still carries the full (<= 512 char) value.
+        doc, _s, dc = self._readoption(1, value="v" * 300)
+        self.assertTrue(dc.complete)
+        line = next(ln for ln in doc["summary"] if "[readoption-modify]" in ln)
+        self.assertIn("...", line)
+        self.assertNotIn("v" * 200, line)
+        self.assertEqual(doc["readoption_scope"]["entry_changes"][0]["changed_fields"]["note"]["new"], "v" * 300)
+
     def test_readoption_32_kib_budget_omits_and_is_flagged(self) -> None:
         # many sizeable entries exhaust the 32 KiB budget before the 64-entry cap
         doc, _s, dc = self._readoption(60, value="w" * 500)
         self.assertGreater(doc["readoption_scope"]["omitted_entry_changes"], 0)
         self.assertIn("readoption:readoption_omitted", dc.reason_codes())
+
+    # Digest produced by the PRE-PR (origin/master @ 4c7def0) `render_change_briefing` for exactly this diff and stub.
+    PRE_PR_COVERAGE_DIGEST = "sha256:9f6a2e6476c4c57efa7620115206b8b4f0112615892acc64ed0fa24a83f3c823"
+
+    def _coverage_only_change(self, *, pinned: bool) -> tuple[dict[str, Any], str, Any]:
+        entries = {"file": {"/h/a": {"state": "absent"}}}
+        base = _goal_v10(domains={"dotfiles": {"coverage": "not-yet-migrated", "entries": entries}})
+        new = _goal_v10(domains={"dotfiles": {"coverage": "comprehensive", "entries": entries}})
+        diff = {"hunks": {}, "coverage_changes": {"dotfiles": {"old": "not-yet-migrated", "new": "comprehensive"}}}
+        return _render_ex(_stub_vc(new, pinned=pinned), baseline=base, diff=diff)
+
+    def test_pre_v11_briefing_with_a_coverage_change_keeps_its_exact_pre_pr_digest(self) -> None:
+        doc, sha, dc = self._coverage_only_change(pinned=False)
+        self.assertEqual(sha, self.PRE_PR_COVERAGE_DIGEST)
+        self.assertIsNone(dc)
+        self.assertFalse(any("[coverage]" in ln for ln in doc["summary"]), doc["summary"])
+        self.assertEqual(doc["summary"][-1], "Authoritative diff: 0 hunk(s), 1 coverage change(s)")
+
+    def test_pinned_pre_v11_device_lists_the_coverage_change_so_its_verdict_is_honest(self) -> None:
+        doc, sha, dc = self._coverage_only_change(pinned=True)
+        self.assertTrue(dc.complete)
+        self.assertIn("  - [coverage] dotfiles: not-yet-migrated -> comprehensive", doc["summary"])
+        self.assertNotEqual(sha, self.PRE_PR_COVERAGE_DIGEST)  # a new pin has no historical digests to preserve
+
+    def test_malformed_leaf_hunks_of_every_kind_are_non_renderable(self) -> None:
+        for kind in ("file", "symlink", "package", "service", "trust-policy"):
+            for leaf in ("oops", ["x"], 7, {}):
+                diff = {"hunks": {"dotfiles": {kind: {"id": leaf}}}}
+                for sv in (9, 10):
+                    goal = _goal_v10(schema_version=sv)
+                    _doc, _sha, dc = _render_ex(_stub_vc(goal), baseline=goal, diff=diff)
+                    self.assertEqual(dc.reason_codes(), ("hunks:entry_non_renderable",), (kind, leaf, sv))
+        # well-formed leaves of any kind stay complete
+        ok = {"hunks": {"dotfiles": {"symlink": {"id": {"old": {"state": "absent"}, "new": {"state": "absent"}}}}}}
+        _doc, _sha, dc_ok = _render_ex(_stub_vc(_goal_v10()), baseline=_goal_v10(), diff=ok)
+        self.assertTrue(dc_ok.complete)
+
+    def test_first_adoption_inventories_populated_not_yet_migrated_domains(self) -> None:
+        def adoption(n_nym: int, n_managed: int = 1, *, nym_entries: bool = True) -> Any:
+            doms: dict[str, Any] = {
+                "dotfiles": {
+                    "coverage": "comprehensive",
+                    "entries": {"file": {f"/h/m{i:03d}": {"state": "absent"} for i in range(n_managed)}},
+                },
+                "later": {"coverage": "not-yet-migrated"},
+                "waived": {"coverage": "deliberately-unmanaged"},
+            }
+            if nym_entries:
+                doms["later"]["entries"] = {"file": {f"/h/n{i:03d}": {"state": "absent"} for i in range(n_nym)}}
+            return _render_ex(_stub_vc(_goal_v10(domains=doms)), baseline=None, diff=None)
+
+        doc, _sha, dc = adoption(3)
+        scope = doc["initial_scope"]
+        self.assertEqual(scope["managed_domains"], ["device-trust", "dotfiles"])  # confirmation semantics unchanged
+        self.assertEqual(scope["not_yet_migrated_domains"], ["later"])
+        self.assertEqual(sorted(scope["domains"]), ["device-trust", "dotfiles", "later"])
+        self.assertEqual(sorted(scope["domains"]["later"]["entries"]["file"]), ["/h/n000", "/h/n001", "/h/n002"])
+        self.assertIn("  + [initial] later/file:/h/n000", doc["summary"])
+        self.assertTrue(dc.complete, dc.reason_codes())
+        # they count against the same 64-entry initial cap (device-trust trust-policy 1 + dotfiles 1 + n)
+        _d, _s, dc_edge = adoption(62)
+        self.assertTrue(dc_edge.complete, dc_edge.reason_codes())
+        _d, _s, dc_over = adoption(63)
+        self.assertEqual(dc_over.to_doc()["reasons"], [{"code": "entry_cap_exceeded", "count": 1, "scope": "initial"}])
+        # a not-yet-migrated domain WITHOUT entries is not inventoried (and does not change the legacy briefing shape)
+        doc_none, _s, _dc = adoption(0, nym_entries=False)
+        self.assertNotIn("later", doc_none["initial_scope"]["domains"])
 
     def test_verdict_is_embedded_in_the_hashed_briefing_for_v11_only(self) -> None:
         # schema < 11: no new key, digest of legacy briefings unchanged by this feature
@@ -759,7 +1021,7 @@ class TestPilotProposeBoundary(_E2EBase):
         dev33 = self._device(33, self.PIN)
         with _env():
             rel2 = dev33.release2(b"v2\n")
-            before = _core_snapshot(dev33.state)
+            before = _core_snapshot(dev33.state, dev33.anchor)
             for call in (
                 lambda: self.propose(dev33, rel2),
                 lambda: _DV.preview_release(dev33.state, release_source=rel2, **self.kw),
@@ -769,7 +1031,7 @@ class TestPilotProposeBoundary(_E2EBase):
                 self.assertEqual(cm.exception.code, "display_incomplete")
                 self.assertIn("hunks:entry_cap_exceeded", str(cm.exception))
             # refused before any nonce was issued: the approval store, HWM and active generation are untouched
-            self.assertEqual(_core_snapshot(dev33.state), before)
+            self.assertEqual(_core_snapshot(dev33.state, dev33.anchor), before)
 
     def test_pinned_device_refuses_truncated_binary_and_oversized_file_content(self) -> None:
         dev = self._device(1, self.PIN)
@@ -812,12 +1074,27 @@ class TestPilotProposeBoundary(_E2EBase):
             dev.root, dev.kr, dev.state, dev.home = root, kr, state, home
             dev.pol = _H._build_tar({"promises.cf": (0o644, b"# policy v1\n")}, prefix="policy/")
             rel1 = dev._release(root / "rel1", 1, b"v1\n")
-            with self.assertRaises(_DV.DeviceValidateError) as cm:
-                _DV.propose_release(
+            anchor = anchor_dir / "a.json"
+            before = _core_snapshot(state, anchor)
+            self.assertFalse((state / "approval").exists())
+            for call in (
+                lambda: _DV.propose_release(
                     state, release_source=rel1, confirmed_domains=_U.DOMAINS, allow_same_fs_anchor=True, now=NOW
-                )
-            self.assertEqual(cm.exception.code, "display_incomplete")
-            self.assertIn("initial:entry_cap_exceeded", str(cm.exception))
+                ),
+                lambda: _DV.preview_release(state, release_source=rel1, allow_same_fs_anchor=True, now=NOW),
+            ):
+                with self.assertRaises(_DV.DeviceValidateError) as cm:
+                    call()
+                self.assertEqual(cm.exception.code, "display_incomplete")
+                self.assertIn("initial:entry_cap_exceeded", str(cm.exception))
+            # Zero-write refusal: the approval store was NOT provisioned, no enrollment marker, no external rollback-anchor
+            # witness, no quarantine copy and no rejects entry exist.
+            self.assertFalse((state / "approval").exists())
+            self.assertFalse((state / "consent-enrolled.json").exists())
+            for sub in ("quarantine", "rejects"):  # may pre-exist as empty directories; must hold nothing
+                self.assertEqual(list((state / sub).rglob("*")) if (state / sub).exists() else [], [], sub)
+            self.assertFalse(anchor.exists())
+            self.assertEqual(_core_snapshot(state, anchor), before)
 
 
 class TestPilotAcceptBoundary(_E2EBase):
@@ -838,12 +1115,12 @@ class TestPilotAcceptBoundary(_E2EBase):
             self.assertFalse(dc.complete)
             record = _per_change_record(prop, seq=2, briefing=True)
             dev.rewrite_config(require_complete_display=True)
-            before = _core_snapshot(dev.state)
+            before = _core_snapshot(dev.state, dev.anchor)
             with self.assertRaises(_DV.DeviceValidateError) as cm:
                 _DV.accept_release(dev.state, release_source=rel2, record_bytes=record, **self.kw)
             self.assertEqual(cm.exception.code, "display_incomplete")  # NOT briefing_sha256_mismatch: the digest matches
             self.assertIn("hunks:entry_cap_exceeded", str(cm.exception))
-            self.assertEqual(_core_snapshot(dev.state), before)  # nonce unconsumed, nothing activated
+            self.assertEqual(_core_snapshot(dev.state, dev.anchor), before)  # nonce unconsumed, nothing activated
 
     def test_control_same_signed_proposal_applies_on_an_unpinned_device(self) -> None:
         with _env():
@@ -883,6 +1160,415 @@ class TestPilotAcceptBoundary(_E2EBase):
                 **self.kw,
             )
             self.assertEqual(res["decision"], "rejected", res)
+
+
+# ---------------------------------------------------------------------------
+# 8. Standing applications, the three hold gates, push-only apply, apply-user (round-2 review)
+# ---------------------------------------------------------------------------
+
+
+def _enroll_grant(dev: Any, mode: str, *, grant_id: str = "g-204", hold_seconds: int = 30) -> str:
+    extra: dict[str, Any] = {"hold_seconds": hold_seconds} if mode == "hold-window" else {}
+    kw = {"allow_same_fs_anchor": True, "now": NOW}
+    nonce = _DV.issue_enrollment_nonce_for_device(
+        dev.state, grant_id=grant_id, mode=mode, covered_signers=[_U.ADVISOR_KEY], grant_class="ordinary",
+        developer_mode=False, ceremony_level="ordinary", not_after="2027-06-01T00:00:00Z", **extra, **kw,
+    )["nonce"]
+    rec: dict[str, Any] = {
+        "schema_version": 11, "record_kind": "standing-enrollment", "host": HOST_KEY, "signer": _U.OWNER_KEY,
+        "sig_alg": "ed25519", "grant_id": grant_id, "generation": 1, "grant_state": "active", "nonce": nonce,
+        "mode": mode, "covered_signers": [_U.ADVISOR_KEY], "class": "ordinary", "developer_mode": False,
+        "not_after": "2027-06-01T00:00:00Z", **extra,
+    }
+    _DV.enroll_standing_grant(dev.state, record_bytes=_H._sign_approval_record(rec, _U.SEED_OWNER), **kw)
+    return nonce
+
+
+def _standing_application(dev: Any, nonce: str, content: bytes, *, grant_id: str = "g-204", seq: int = 1) -> bytes:
+    return _H._sign_approval_record(
+        {
+            "schema_version": 11, "record_kind": "standing-application", "host": HOST_KEY, "signer": _U.ADVISOR_KEY,
+            "sig_alg": "ed25519", "grant_id": grant_id, "generation": 1, "application_seq": seq,
+            "enrollment_nonce": nonce, "baseline_sha256": _AE.canonical_sha256(dev.goal(dev.content_v1)),
+            "proposed_sha256": _AE.canonical_sha256(dev.goal(content)), "ceremony_class": "ordinary",
+        },
+        _U.SEED_ADVISOR,
+    )
+
+
+@contextlib.contextmanager
+def _no_carve_out() -> Any:
+    """The fixture's home is outside a resolvable `/home/<user>`, so every file hunk is `privileged` and R1-carved out
+    of standing grants. That classification is orthogonal to the display gate under test: neutralise it so the
+    ordinary standing/hold paths actually run (on every loaded copy of the contract module)."""
+    mods = {id(m): m for m in (_DV._get_v11_contract(), _DV._AE._get_v11_contract())}.values()
+    with contextlib.ExitStack() as stack:
+        for m in mods:
+            stack.enter_context(mock.patch.object(m, "is_privileged_path", return_value=False))
+            stack.enter_context(mock.patch.object(m, "is_v11_r1_carved_out", return_value=False))
+        yield
+
+
+class TestStandingAndHoldGates(_E2EBase):
+    """`require_complete_display` is pinned INDEPENDENTLY of E4 (standing grants stay allowed on these devices)."""
+
+    PIN = {"require_complete_display": True}
+
+    def _setup(self, n_files: int, mode: str, flags: dict[str, bool] | None) -> tuple[Any, Path, str]:
+        dev = self._device(n_files, flags)
+        nonce = _enroll_grant(dev, mode)
+        return dev, dev.release2(b"v2\n"), nonce
+
+    def _accept(self, dev: Any, rel: Path, nonce: str) -> dict[str, Any]:
+        return _DV.accept_release(
+            dev.state, release_source=rel, record_bytes=_standing_application(dev, nonce, b"v2\n"), **self.kw
+        )
+
+    def test_immediate_standing_approval_is_refused_before_anything_advances(self) -> None:
+        with _env(), _no_carve_out():
+            dev, rel2, nonce = self._setup(33, "standing-approval", self.PIN)
+            self.assertFalse(_DV._load_device_config_if_present(dev.state).disallow_standing_grants)  # not E4
+            before = _core_snapshot(dev.state, dev.anchor)
+            with self.assertRaises(_DV.DeviceValidateError) as cm:
+                self._accept(dev, rel2, nonce)
+            self.assertEqual(cm.exception.code, "display_incomplete")
+            self.assertIn("hunks:entry_cap_exceeded", str(cm.exception))
+            # application mark, pending holds, external witness, HWM and active generation are byte-identical
+            self.assertEqual(_core_snapshot(dev.state, dev.anchor), before)
+
+    def test_unconfirmed_hold_window_creation_is_refused_before_a_hold_exists(self) -> None:
+        with _env(), _no_carve_out():
+            dev, rel2, nonce = self._setup(33, "hold-window", self.PIN)
+            before = _core_snapshot(dev.state, dev.anchor)
+            with self.assertRaises(_DV.DeviceValidateError) as cm:
+                self._accept(dev, rel2, nonce)
+            self.assertEqual(cm.exception.code, "display_incomplete")
+            self.assertEqual(_core_snapshot(dev.state, dev.anchor), before)
+
+    def test_unpinned_controls_take_both_standing_paths_with_the_same_incomplete_release(self) -> None:
+        with _env(), _no_carve_out():
+            dev, rel2, nonce = self._setup(33, "hold-window", None)
+            before = _core_snapshot(dev.state, dev.anchor)
+            res = self._accept(dev, rel2, nonce)
+            self.assertIn("hold_id", res, res)
+            self.assertNotEqual(_core_snapshot(dev.state, dev.anchor), before)  # a pending hold really was created
+        with _env(), _no_carve_out():
+            dev2, rel2b, nonce2 = self._setup(33, "standing-approval", None)
+            res2 = self._accept(dev2, rel2b, nonce2)
+            self.assertEqual(res2.get("decision"), "applied", res2)
+
+    def test_complete_release_still_takes_both_standing_paths_on_a_pinned_device(self) -> None:
+        with _env(), _no_carve_out():
+            dev, rel2, nonce = self._setup(32, "standing-approval", self.PIN)
+            res = self._accept(dev, rel2, nonce)
+            self.assertEqual(res.get("decision"), "applied", res)
+            ev = _active_meta(dev).display_complete_briefing_sha256
+            self.assertIsNotNone(ev, "a standing approval under the pin must record display evidence")
+            self.assertEqual(dev.apply()["status"], "applied")
+        with _env(), _no_carve_out():
+            dev2, rel2b, nonce2 = self._setup(32, "hold-window", self.PIN)
+            res2 = self._accept(dev2, rel2b, nonce2)
+            self.assertIn("hold_id", res2, res2)
+
+    def test_completed_hold_on_a_pinned_device_records_display_evidence(self) -> None:
+        with _env(), _no_carve_out():
+            dev, rel2, nonce = self._setup(32, "hold-window", self.PIN)
+            hold_id = self._accept(dev, rel2, nonce)["hold_id"]
+            shown = _DV.render_hold_briefing_for_device(dev.state, release_source=rel2, **self.kw)
+            self.assertEqual(shown["briefing"]["v11_briefing"]["display_completeness"], {"complete": True, "reasons": []})
+            _DV.confirm_hold_display_for_device(
+                dev.state, release_source=rel2, briefing_sha256=shown["briefing_sha256"], hold_id=hold_id,
+                now_mono=100.0, boot_epoch="boot-1", **self.kw,
+            )
+            done = _DV.complete_hold_for_device(
+                dev.state, release_source=rel2, hold_id=hold_id, projection_out=dev.root / "proj.json",
+                now_mono=135.0, boot_epoch="boot-1", **self.kw,
+            )
+            self.assertEqual(done["status"], "applied", done)
+            self.assertIsNotNone(_active_meta(dev).display_complete_briefing_sha256)
+            self.assertEqual(dev.apply()["status"], "applied")
+
+    def test_hold_show_confirm_and_complete_each_refuse_an_incomplete_display(self) -> None:
+        # The hold was created while the device was unpinned; the owner then pins `require_complete_display`.
+        with _env(), _no_carve_out():
+            dev, rel2, nonce = self._setup(33, "hold-window", None)
+            res = self._accept(dev, rel2, nonce)
+            hold_id = res["hold_id"]
+            shown = _DV.render_hold_briefing_for_device(dev.state, release_source=rel2, **self.kw)
+            briefing_sha = shown["briefing_sha256"]
+            dev.rewrite_config(require_complete_display=True)
+            before = _core_snapshot(dev.state, dev.anchor)
+            calls = {
+                "hold-show": lambda: _DV.render_hold_briefing_for_device(dev.state, release_source=rel2, **self.kw),
+                "hold-confirm": lambda: _DV.confirm_hold_display_for_device(
+                    dev.state, release_source=rel2, briefing_sha256=briefing_sha, hold_id=hold_id, **self.kw
+                ),
+                "hold-complete": lambda: _DV.complete_hold_for_device(dev.state, release_source=rel2, hold_id=hold_id, **self.kw),
+            }
+            for label, call in calls.items():
+                with self.assertRaises(_DV.DeviceValidateError, msg=label) as cm:
+                    call()
+                self.assertEqual(cm.exception.code, "display_incomplete", label)
+                self.assertIn("hunks:entry_cap_exceeded", str(cm.exception), label)
+            self.assertEqual(_core_snapshot(dev.state, dev.anchor), before)
+
+
+def _active_meta(dev: Any) -> Any:
+    """The `GenerationMeta` of the committed active generation (`<state>/current` -> generation dir)."""
+    gen = (dev.state / "current").resolve()
+    return _DV.GenerationMeta.from_bytes((gen / "release-meta.json").read_bytes())
+
+
+class TestPushOnlyAndApplyUser(_E2EBase):
+    """The pin holds on the actuation routes too: push-only apply and `apply-user` (`require_complete_display`)."""
+
+    PIN = {"require_complete_display": True}
+
+    def test_push_only_commit_is_refused_on_a_pinned_device_with_an_unactuated_destination(self) -> None:
+        with _env():
+            dev = self._device(2, self.PIN)
+            rel = dev._release(dev.root / "rel-push", 2, b"push\n")
+            before = _core_snapshot(dev.state, dev.anchor)
+            proj, pol = dev.root / "proj.json", dev.root / "policy-link"
+            with self.assertRaises(_DV.DeviceValidateError) as cm:
+                _DV.verify_and_apply_release(
+                    dev.state, release_source=rel, projection_out=proj, policy_symlink=pol, record_rejects=False, **self.kw
+                )
+            self.assertEqual(cm.exception.code, "consent_required")
+            self.assertIn("require_complete_display", str(cm.exception))
+            self.assertEqual(_core_snapshot(dev.state, dev.anchor), before)
+            self.assertFalse(os.path.lexists(proj) or os.path.lexists(pol))
+            self.assertFalse(any(dev.home.glob("f*.txt")), "a push-only refusal actuated the destination")
+
+    def _fresh_push_only(self, root: Path, kr: dict[str, Any], **pin: bool) -> tuple[Path, Path, Path, Path]:
+        """A not-yet-consent-enrolled device plus a signed operator-tier push-only release for it."""
+        anchor_dir = root / "anchor_domain"
+        anchor_dir.mkdir(mode=0o700)
+        state = root / "state"
+        _DV.init_device_state(
+            state, bootstrap_root_bytes=kr["root_v1"], host_id=_U.HOST_ID, host_key=_U.HOST_KEY, max_schema_version=11,
+            expected_supervisor="launchd", bootstrap_owner_keys=(_U.OWNER_KEY,),
+            rollback_anchor_path=anchor_dir / "anchor.json", now=NOW, **pin,
+        )
+        pol = _H._build_tar({"promises.cf": (0o644, b"# policy\n")}, prefix="policy/")
+        content = b"push-only\n"
+        dest = root / "pushed" / "config.txt"
+        goal = _H._build_v11_goal(
+            policy_tar_bytes=pol, tier="operator", local_yes_required=False,
+            files={os.fspath(dest): {
+                "state": "present", "bundle": "dotfiles", "owner": CUR_USER, "group": CUR_GROUP, "mode": "0644",
+                "conflict_policy": "refuse", "content": {"blob": {"sha256": _sha(content), "size_bytes": len(content)}},
+            }},
+        )
+        rel = root / "rel"
+        _H._write_v11_release_dir(
+            rel, kr=kr, version=1, host_id=_U.HOST_ID, policy_tar_bytes=pol, goal_doc=goal, blobs={_sha(content): content}
+        )
+        return state, rel, anchor_dir, dest
+
+    def test_push_only_on_a_not_yet_enrolled_pinned_device_is_refused_before_staging(self) -> None:
+        kr = _H._make_tuf_keyring()
+        with _env():
+            td, root = _tmp_root()
+            self.addCleanup(td.cleanup)
+            state, rel, anchor_dir, dest = self._fresh_push_only(root, kr, require_complete_display=True)
+            before = _core_snapshot(state, anchor_dir / "anchor.json")
+            proj, pol = root / "proj.json", root / "policy-link"
+            with self.assertRaises(_DV.DeviceValidateError) as cm:
+                _DV.verify_and_apply_release(
+                    state, release_source=rel, projection_out=proj, policy_symlink=pol, record_rejects=False, **self.kw
+                )
+            self.assertEqual(cm.exception.code, "consent_required")
+            self.assertIn("require_complete_display", str(cm.exception))
+            self.assertEqual(_core_snapshot(state, anchor_dir / "anchor.json"), before)
+            self.assertFalse(os.path.lexists(proj) or os.path.lexists(pol) or os.path.lexists(dest))
+            self.assertFalse(os.path.lexists(state / "current"), "a generation was committed")
+            # dry run is verify-only and stays allowed
+            dry = _DV.verify_and_apply_release(
+                state, release_source=rel, dry_run=True, projection_out=proj, policy_symlink=pol, **self.kw
+            )
+            self.assertEqual(dry["status"], "dry_run", dry)
+
+    def test_unpinned_control_commits_the_same_push_only_release(self) -> None:
+        kr = _H._make_tuf_keyring()
+        with _env():
+            td, root = _tmp_root()
+            self.addCleanup(td.cleanup)
+            state, rel, _anchor_dir, _dest = self._fresh_push_only(root, kr)
+            res = _DV.verify_and_apply_release(
+                state, release_source=rel, projection_out=root / "proj.json", policy_symlink=root / "policy-link", **self.kw
+            )
+            self.assertEqual(res["status"], "applied", res)
+
+    def test_accepted_generation_under_the_pin_records_evidence_and_applies(self) -> None:
+        with _env():
+            dev = self._device(2, self.PIN)
+            self.assertIsNotNone(_active_meta(dev).display_complete_briefing_sha256)
+            self.assertTrue(_AE.SHA256_RE.match(_active_meta(dev).display_complete_briefing_sha256))
+            self.assertEqual(dev.apply()["status"], "applied")
+            self.assertTrue((dev.home / "f000.txt").exists())
+
+    def test_unpinned_generation_carries_no_display_evidence(self) -> None:
+        with _env():
+            dev = self._device(2, None)
+            self.assertIsNone(_active_meta(dev).display_complete_briefing_sha256)
+
+    def test_apply_user_refuses_a_pre_pin_active_generation_and_leaves_the_destination_unactuated(self) -> None:
+        with _env():
+            dev = self._device(2, None)  # accepted while unpinned: no evidence in the active generation
+            dev.rewrite_config(require_complete_display=True)
+            before = _core_snapshot(dev.state, dev.anchor)
+            with self.assertRaises(_DV.DeviceValidateError) as cm:
+                dev.apply()
+            self.assertEqual(cm.exception.code, "display_incomplete")
+            self.assertEqual(cm.exception.details["display_incomplete_reasons"], ["generation:display_evidence_missing"])
+            self.assertEqual(_core_snapshot(dev.state, dev.anchor), before)
+            self.assertFalse(any(dev.home.glob("f*.txt")), "apply-user actuated a generation without display evidence")
+
+    def test_metadata_refresh_carries_the_evidence_forward(self) -> None:
+        with _env():
+            dev = self._device(2, self.PIN)
+            ev = _active_meta(dev).display_complete_briefing_sha256
+            self.assertIsNotNone(ev)
+            ref = dev.root / "rel-refresh"
+            _H._write_v11_release_dir(
+                ref, kr=dev.kr, version=2, host_id=_U.HOST_ID, policy_tar_bytes=dev.pol,
+                goal_doc=dev.goal(dev.content_v1),
+                blobs={_sha(dev._file_content(dev.content_v1, i)): dev._file_content(dev.content_v1, i) for i in range(dev.N_FILES)},
+            )
+            out = _DV.refresh_metadata_for_device(dev.state, release_source=ref, **self.kw)
+            self.assertEqual(out["status"], "metadata_advanced", out)
+            self.assertEqual(_active_meta(dev).release_version, 2, "the refresh must commit a NEW generation")
+            self.assertEqual(_active_meta(dev).display_complete_briefing_sha256, ev)
+            self.assertEqual(dev.apply()["status"], "applied")
+
+
+class TestBootstrapCliAndConsentConfig(_E2EBase):
+    """The pin on the bootstrap preview, the real CLI entry point, and `configure-consent` (which must not drop it)."""
+
+    def _first_adoption_release(self, root: Path, kr: dict[str, Any], n_files: int) -> Path:
+        pol = _H._build_tar({"promises.cf": (0o644, b"# policy v1\n")}, prefix="policy/")
+        files: dict[str, Any] = {}
+        blobs: dict[str, bytes] = {}
+        for i in range(n_files):
+            raw = b"first adoption %d\n" % i
+            blobs[_sha(raw)] = raw
+            files[os.fspath(root / "home" / f"f{i:03d}.txt")] = {
+                "state": "present", "bundle": "dotfiles", "owner": CUR_USER, "group": CUR_GROUP, "mode": "0644",
+                "conflict_policy": "refuse", "content": {"blob": {"sha256": _sha(raw), "size_bytes": len(raw)}},
+            }
+        rel = root / f"rel-{n_files}"
+        _H._write_v11_release_dir(
+            rel, kr=kr, version=1, host_id=_U.HOST_ID, policy_tar_bytes=pol,
+            goal_doc=_H._build_v11_goal(policy_tar_bytes=pol, files=files), blobs=blobs,
+        )
+        return rel
+
+    def _root(self) -> tuple[Path, dict[str, Any], Path]:
+        td, root = _tmp_root()
+        self.addCleanup(td.cleanup)
+        anchor_dir = root / "anchor_domain"
+        anchor_dir.mkdir(mode=0o700)
+        return root, _H._make_tuf_keyring(), anchor_dir / "anchor.json"
+
+    def _bootstrap_kw(self, kr: dict[str, Any], anchor: Path, **extra: Any) -> dict[str, Any]:
+        return dict(
+            bootstrap_root_bytes=kr["root_v1"], host_id=_U.HOST_ID, host_key=HOST_KEY, max_schema_version=11,
+            expected_supervisor="launchd", bootstrap_owner_keys=(_U.OWNER_KEY,), confirmed_domains=_U.DOMAINS,
+            rollback_anchor_path=anchor, allow_same_fs_anchor=True, now=NOW, **extra,
+        )
+
+    def test_bootstrap_preview_applies_the_pin_to_a_first_adoption_that_is_not_fully_shown(self) -> None:
+        with _env():
+            root, kr, anchor = self._root()
+            big = self._first_adoption_release(root, kr, 65)
+            small = self._first_adoption_release(root, kr, 3)
+            state = root / "fresh-state"
+            with self.assertRaises(_DV.DeviceValidateError) as cm:
+                _DV.preview_release(state, release_source=big, **self._bootstrap_kw(kr, anchor, require_complete_display=True))
+            self.assertEqual(cm.exception.code, "display_incomplete")
+            self.assertIn("initial:entry_cap_exceeded", str(cm.exception))
+            self.assertFalse(state.exists(), "a refused bootstrap preview created the state dir")
+            # controls: the same 65-entry release previews unpinned (and reports the gap); a 3-entry one previews pinned
+            rep_big = _DV.preview_release(state, release_source=big, **self._bootstrap_kw(kr, anchor))
+            self.assertFalse(_DC.from_doc(rep_big["briefing"]["v11_briefing"]["display_completeness"]).complete)
+            rep_small = _DV.preview_release(
+                state, release_source=small, **self._bootstrap_kw(kr, anchor, require_complete_display=True)
+            )
+            self.assertEqual(rep_small["briefing"]["v11_briefing"]["display_completeness"], {"complete": True, "reasons": []})
+            self.assertFalse(state.exists())
+
+    def test_pin_without_a_trusted_bootstrap_root_is_a_usage_error(self) -> None:
+        with _env():
+            dev = self._device(1, None)
+            with self.assertRaises(_DV.DeviceValidateError) as cm:
+                _DV.preview_release(dev.state, release_source=dev.release2(b"v2\n"), require_complete_display=True, **self.kw)
+            self.assertEqual(cm.exception.code, "usage_error")
+            self.assertIn("bootstrap", str(cm.exception))
+
+    def _cli(self, *args: str) -> subprocess.CompletedProcess[str]:
+        run_env = {k: v for k, v in os.environ.items() if not k.startswith("TENDCF_") or k == "TENDCF_OPENSSL_BIN"}
+        run_env.update({"TENDCF_ALLOW_TEST_CLOCK": "1", "TENDCF_ALLOW_SIMULATED_ANCHOR": "1", "PYTHONDONTWRITEBYTECODE": "1"})
+        return subprocess.run(
+            [sys.executable, "-I", "-S", os.fspath(REPO / "tools" / "tendcf_validate.py"), *args],
+            capture_output=True, text=True, env=run_env, check=False, timeout=180,
+        )
+
+    def test_real_cli_main_pins_on_init_and_refuses_on_preview(self) -> None:
+        root, kr, anchor = self._root()
+        root_json = root / "root.json"
+        root_json.write_bytes(kr["root_v1"])
+        state = root / "state"
+        now = "2026-12-02T16:00:00Z"
+        init = self._cli(
+            "init", "--state-dir", os.fspath(state), "--bootstrap-root", os.fspath(root_json), "--host-id", _U.HOST_ID,
+            "--host-key", HOST_KEY, "--max-schema-version", "11", "--expected-supervisor", "launchd",
+            "--bootstrap-owner-key", _U.OWNER_KEY, "--rollback-anchor", os.fspath(anchor),
+            "--require-complete-display", "--now", now,
+        )
+        self.assertEqual(init.returncode, 0, init.stdout + init.stderr)
+        with _env():
+            cfg = _DV._load_device_config_if_present(state)
+        self.assertTrue(cfg.require_complete_display)
+        self.assertFalse(cfg.disallow_simulated_anchor or cfg.disallow_standing_grants or cfg.require_briefing_sha256)
+        big = self._first_adoption_release(root, kr, 65)
+        small = self._first_adoption_release(root, kr, 3)
+        common = ("--state-dir", os.fspath(state), "--rollback-anchor", os.fspath(anchor), "--now", now,
+                  "--confirmed-domain", "device-trust", "--confirmed-domain", "dotfiles")
+        refused = self._cli("preview", "--release-dir", os.fspath(big), *common)
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn("display_incomplete", refused.stderr)
+        ok = self._cli("preview", "--release-dir", os.fspath(small), *common)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertEqual(json.loads(ok.stdout)["briefing"]["v11_briefing"]["display_completeness"], {"complete": True, "reasons": []})
+        # the CLI bootstrap preview takes the same switch
+        fresh = root / "fresh-state"
+        boot = self._cli(
+            "preview", "--release-dir", os.fspath(big), "--bootstrap-root", os.fspath(root_json), "--host-id", _U.HOST_ID,
+            "--host-key", HOST_KEY, "--max-schema-version", "11", "--expected-supervisor", "launchd",
+            "--bootstrap-owner-key", _U.OWNER_KEY, "--require-complete-display",
+            "--state-dir", os.fspath(fresh), "--rollback-anchor", os.fspath(anchor), "--now", now,
+            "--confirmed-domain", "device-trust", "--confirmed-domain", "dotfiles",
+        )
+        self.assertNotEqual(boot.returncode, 0, boot.stdout)
+        self.assertIn("display_incomplete", boot.stderr)
+        self.assertFalse(fresh.exists())
+
+    def test_configure_consent_preserves_the_pin(self) -> None:
+        with _env():
+            root, kr, anchor = self._root()
+            state = root / "state"
+            _DV.init_device_state(
+                state, bootstrap_root_bytes=kr["root_v1"], host_id=_U.HOST_ID, host_key=HOST_KEY, max_schema_version=11,
+                expected_supervisor="launchd", now=NOW, require_complete_display=True,
+            )
+            self.assertTrue(_DV._load_device_config_if_present(state).require_complete_display)
+            _DV.configure_device_consent(
+                state, rollback_anchor_path=anchor, bootstrap_owner_keys=(_U.OWNER_KEY,), allow_same_fs_anchor=True
+            )
+            cfg = _DV._load_device_config_if_present(state)
+            self.assertTrue(cfg.require_complete_display)
+            self.assertEqual(tuple(cfg.bootstrap_owner_keys), (_U.OWNER_KEY,))
 
 
 if __name__ == "__main__":
