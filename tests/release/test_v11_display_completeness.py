@@ -2461,6 +2461,74 @@ class TestOffStateStagingRound6(_E2EBase):
         self.assertIsNotNone(ok)
         os.close(ok[0])
 
+    @staticmethod
+    def _fake_dir_stat(*, uid: int, gid: int, mode: int) -> os.stat_result:
+        return os.stat_result((stat.S_IFDIR | mode, 1, 1, 2, uid, gid, 4096, 0, 0, 0))
+
+    def test_leaf_writability_fallback_applies_exactly_one_posix_permission_class(self) -> None:
+        """Round 9: with no effective-id probe a non-owner is judged by the GROUP bits when `st_gid` is its effective or a
+        supplementary gid, by the OTHER bits otherwise; unreadable groups fail closed."""
+        if os.geteuid() == 0:
+            self.skipTest("root passes the fallback")
+        euid = os.geteuid()
+        foreign_uid = euid + 4242
+        egid, supp, other_gid = 4101, 4102, 4103
+        sticky_gr_rx = 0o1757  # group r-x, other rwx
+        sticky_gr_rwx = 0o1775  # group rwx, other r-x
+
+        def writable(gid: int, mode: int, *, groups: Any = (supp,)) -> bool:
+            st = self._fake_dir_stat(uid=foreign_uid, gid=gid, mode=mode)
+            with mock.patch.object(os, "supports_effective_ids", set()), mock.patch("os.getegid", return_value=egid), mock.patch(
+                "os.getgroups", return_value=list(groups)
+            ):
+                return _DV._leaf_is_writable(-1, st)
+
+        self.assertFalse(writable(egid, sticky_gr_rx), "effective-gid match: group r-x must win over other rwx")
+        self.assertFalse(writable(supp, sticky_gr_rx), "supplementary-gid match: group r-x must win over other rwx")
+        self.assertTrue(writable(egid, sticky_gr_rwx), "effective-gid match with group rwx")
+        self.assertTrue(writable(supp, sticky_gr_rwx), "supplementary-gid match with group rwx")
+        self.assertFalse(writable(other_gid, sticky_gr_rwx), "non-matching group: other r-x is not writable")
+        self.assertTrue(writable(other_gid, sticky_gr_rx), "non-matching group: other rwx is writable")
+        # the owner is judged by the owner bits, never by group/other
+        own = self._fake_dir_stat(uid=euid, gid=egid, mode=0o700)
+        with mock.patch.object(os, "supports_effective_ids", set()):
+            self.assertTrue(_DV._leaf_is_writable(-1, own))
+            self.assertFalse(_DV._leaf_is_writable(-1, self._fake_dir_stat(uid=euid, gid=egid, mode=0o577)))
+        # unreadable groups fail closed for a non-owner, whatever the other bits say
+        for exc in (OSError(1, "no"), AttributeError("no getgroups")):
+            with self.subTest(exc=type(exc).__name__):
+                st = self._fake_dir_stat(uid=foreign_uid, gid=other_gid, mode=0o1777)
+                with mock.patch.object(os, "supports_effective_ids", set()), mock.patch("os.getgroups", side_effect=exc):
+                    self.assertFalse(_DV._leaf_is_writable(-1, st))
+
+    def test_a_group_rx_sticky_parent_falls_through_to_the_next_candidate_when_probe_is_unavailable(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root passes the fallback")
+        root = self._scratch()
+        state = self._state()
+        usable = root / "usable"
+        usable.mkdir(mode=0o700)
+        bad = root / "bad"
+        bad.mkdir()
+        os.chmod(bad, 0o1757)
+        bad_ino = os.stat(bad).st_ino
+        real_fstat = os.fstat
+
+        def fake_fstat(fd: int) -> Any:
+            st = real_fstat(fd)
+            if st.st_ino == bad_ino:  # make `bad` look like a root-owned directory the caller reaches through its group
+                lst = list(st)
+                lst[4] = 0
+                lst[5] = os.getegid()
+                return os.stat_result(lst)
+            return st
+
+        with self._temp_env(bad, (os.fspath(usable),)), mock.patch.object(os, "supports_effective_ids", set()), mock.patch(
+            "os.fstat", fake_fstat
+        ):
+            self.assertIsNone(_DV._open_verified_temp_parent(os.fspath(bad), state))
+            self.assertEqual(_DV._preview_temp_parent(state), usable.resolve())
+
     # -- adopted namespace must be exactly 0o700 and ACL-clean ---------------------------------------------------------------
     def test_an_existing_namespace_with_a_third_party_acl_or_mode_0500_is_skipped_unmodified(self) -> None:
         if os.geteuid() == 0:

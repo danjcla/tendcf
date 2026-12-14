@@ -12310,10 +12310,11 @@ class _ProtectedProfile(NamedTuple):
 def _protected_profile(abs_state: Path, protected_paths: Sequence[Path | str | None] = ()) -> _ProtectedProfile:
     """Resolved paths plus `(st_dev, st_ino)` identities of every directory the off-state path must stay disjoint from.
 
-    Returns `(paths, self_ids, ancestor_ids)`: the `realpath` of `abs_state` (both spellings) and each protected
-    directory (rollback-anchor parent, output parents), the identities of those that already exist, and the identities
-    of all their existing ancestors. Identity (not spelling) catches bind/alias paths; the path list also covers
-    directories that do not exist yet.
+    Returns `_ProtectedProfile(paths, self_ids, ancestor_ids, absent)`: `paths` are the `realpath` and the given spelling
+    of `abs_state` and of each protected directory (rollback-anchor parent, output parents); `self_ids` are the
+    identities of those that already exist and `ancestor_ids` those of all their existing ancestors (identity, not
+    spelling, catches bind/alias paths); `absent` holds, for each protected path that does not exist yet, the identity of
+    its nearest existing ancestor and the case/NFC-folded names of the missing tail.
     """
     paths: list[Path] = []
     self_ids: set[tuple[int, int]] = set()
@@ -12400,9 +12401,13 @@ def _leaf_is_writable(dir_fd: int, st: os.stat_result) -> bool:
     """Is the opened directory writable and searchable by the ids this process creates files with? Fail closed if unsure.
 
     Uses `faccessat(AT_EACCESS)` (`effective_ids=True`, `dir_fd`) where the platform supports it, so a split-credential
-    process is judged by its EFFECTIVE ids. When that probe is unsupported or errors the answer is derived from the mode:
-    root passes; the owner needs `0o300`; any other user needs world write+search (`0o003`) because group membership is
-    not modelled here (owner bits of a root-owned `0o755` leaf say nothing about a non-owner).
+    process is judged by its EFFECTIVE ids. When that probe is unsupported or errors the answer is derived from the mode
+    with the POSIX permission-class rule (exactly ONE class applies): euid 0 passes; the owner (`st_uid == euid`) needs
+    `0o300`; otherwise, if `st_gid` is the effective gid or one of the supplementary groups (`os.getegid()`,
+    `os.getgroups()`) the GROUP bits decide (`0o030`), and only a user in none of these needs the OTHER bits (`0o003`).
+    Whether the groups can be read is not assumed: if `getegid`/`getgroups` is missing or raises, the answer is `False`
+    (fail closed). The owner bits of a root-owned `0o755` leaf say nothing about a non-owner, and a matching group with
+    `r-x` is not writable even when `other` is `rwx`.
     """
     try:
         if os.access in os.supports_dir_fd and os.access in os.supports_effective_ids:
@@ -12415,6 +12420,12 @@ def _leaf_is_writable(dir_fd: int, st: os.stat_result) -> bool:
         return True
     if st.st_uid == euid:
         return (mode & 0o300) == 0o300
+    try:
+        gids = {os.getegid(), *os.getgroups()}
+    except (AttributeError, OSError):
+        return False
+    if st.st_gid in gids:
+        return (mode & 0o030) == 0o030
     return (mode & 0o003) == 0o003
 
 
@@ -12426,9 +12437,10 @@ def _open_verified_temp_parent(
     The candidate is resolved once with `realpath` and the resolved path is then re-walked component by component from `/`
     (`_open_trusted_dir_chain`: `O_DIRECTORY|O_NOFOLLOW` on every component, each root/euid-owned and rename-protected),
     so a symlink swapped into any component after the resolution fails closed instead of redirecting the returned
-    pathname. The leaf must also be effectively writable and searchable (`_leaf_is_writable`: effective
-    ids where the platform supports `faccessat(AT_EACCESS)`, the owner bits for a non-root euid, so a split-credential
-    process is judged by the ids it will actually create files with), and neither equal to nor inside `abs_state` or any
+    pathname. The leaf must also be effectively writable and searchable (`_leaf_is_writable`: `faccessat(AT_EACCESS)`
+    with the effective ids where the platform supports it; otherwise the POSIX owner/group/other mode bits selected by
+    the euid and the effective and supplementary gids, failing closed if the groups cannot be read, so a
+    split-credential process is judged by the ids it will actually create files with), and neither equal to nor inside `abs_state` or any
     other protected directory (by path AND `(st_dev, st_ino)` identity of every component). Under `euid == 0` the access
     check is always true, so the ownership/sticky rules are what reject a user-owned `TMPDIR` kept across `sudo`, a
     non-sticky `0o777` directory and a replaceable ancestor. Any failure returns `None` so the caller can try the next
