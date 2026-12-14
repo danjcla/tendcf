@@ -28,6 +28,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -645,6 +646,124 @@ class TestStage4FidelityRound2(unittest.TestCase):
         self.assertEqual(verdict(goal, {"coverage_changes": cov["coverage_changes"], "hunks": {}}), ())
         # control: FIRST adoption (no baseline) inventories the same binary file and refuses to call it complete
         self.assertEqual(verdict(None, None), ("file:content_binary",))
+
+    def _real_entries(self) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        goal = _H._build_v11_goal(policy_tar_bytes=self.pol)
+        real_file = self._file_entry(b"x\n")
+        tar = _mk_tar([("a.txt", "file", 0o644, b"x\n")])
+        tsha = _sha(tar)
+        (self.state / "trees" / f"sha256-{tsha.split(':', 1)[1]}.tar").write_bytes(tar)
+        return goal, real_file, {"state": "present", "sha256": tsha, "file_count": 1, "total_bytes": len(tar)}
+
+    def test_direct_stage4_hunk_sides_need_an_explicit_contract_valid_state(self) -> None:
+        """Round 5: a Mapping side is only renderable with `state` `present` (+ sha256) or, for a `file`, `absent`; `{}` and an
+        unrecognized state used to derive no digest on either side and so read as "unchanged" (`complete=True`)."""
+        goal, real_file, real_tree = self._real_entries()
+
+        def verdict(bucket: str, leaf: Any) -> tuple[str, ...]:
+            ann, _ = _V11S4.render_v11_briefing_annotations(
+                self.state, baseline_goal=goal, proposed_goal=goal, diff={"hunks": {"dotfiles": {bucket: {"i": leaf}}}},
+                ledger_rows=[],
+            )
+            return _DC.from_doc(ann["display_completeness"]).reason_codes()
+
+        for bucket, scope, real in (("file", "file", real_file), ("artifact-tree", "tree", real_tree)):
+            bad = f"{scope}:entry_non_renderable"
+            for leaf in (
+                {"new": {}},
+                {"old": {}, "new": {"state": "bogus"}},
+                {"new": {"state": "bogus"}},
+                {"old": real, "new": {}},
+                {"new": {"state": None}},
+                {"new": {"state": ["present"]}},
+            ):
+                with self.subTest(bucket=bucket, leaf=repr(leaf)[:48]):
+                    self.assertEqual(verdict(bucket, leaf), (bad,))
+            with self.subTest(bucket=bucket, kind="valid"):
+                self.assertEqual(verdict(bucket, {"new": real}), ())
+        # `v11_contract.validate_goal_entries`: a file may be a tombstone, an artifact-tree is only ever `present`
+        self.assertEqual(verdict("file", {"old": real_file, "new": {"state": "absent"}}), ())
+        self.assertEqual(verdict("file", {"old": {"state": "absent"}, "new": real_file}), ())
+        self.assertEqual(verdict("artifact-tree", {"old": real_tree, "new": {"state": "absent"}}), ("tree:entry_non_renderable",))
+
+    def test_malformed_present_hunks_is_never_read_as_no_change(self) -> None:
+        goal, _rf, _rt = self._real_entries()
+        for bad in ("bad", None, ["x"], 7, True):
+            with self.subTest(hunks=repr(bad)):
+                ann, _ = _V11S4.render_v11_briefing_annotations(
+                    self.state, baseline_goal=goal, proposed_goal=goal, diff={"hunks": bad}, ledger_rows=[]
+                )
+                self.assertEqual(_DC.from_doc(ann["display_completeness"]).reason_codes(), ("hunks:entry_non_renderable",))
+        ann, _ = _V11S4.render_v11_briefing_annotations(
+            self.state, baseline_goal=goal, proposed_goal=goal, diff={"hunks": {}}, ledger_rows=[]
+        )
+        self.assertEqual(ann["display_completeness"], {"complete": True, "reasons": []})  # an EMPTY mapping is zero hunks
+
+    def _bump(self, baseline: Any, proposed: Any, old: int, new: int) -> tuple[dict[str, Any], list[str]]:
+        # `compute_authoritative_diff` carries NEITHER hunks NOR coverage_changes on a `version_bump`
+        return _V11S4.render_v11_briefing_annotations(
+            self.state, baseline_goal=baseline, proposed_goal=proposed,
+            diff={"version_bump": {"old": old, "new": new}}, ledger_rows=[],
+        )
+
+    def test_version_bump_from_a_legacy_goal_inventories_every_proposed_entry(self) -> None:
+        """Round 5 (`v9 -> v11` re-adoption): the diff has no `hunks`, yet none of the proposed v11 entries was ever displayed,
+        so ALL of them are inventoried exactly as at first adoption (a binary blob must not pass under the pin)."""
+        text_p, bin_p = os.fspath(self.home / "a.txt"), os.fspath(self.home / "b.bin")
+        text_e, bin_e = self._file_entry(b"hello\n"), self._file_entry(b"\xff\xfe\x00 binary")
+        tar = _mk_tar([("t.txt", "file", 0o644, b"tree text\n")])
+        tsha = _sha(tar)
+        (self.state / "trees" / f"sha256-{tsha.split(':', 1)[1]}.tar").write_bytes(tar)
+        tree_e = {"state": "present", "sha256": tsha, "file_count": 1, "total_bytes": len(tar)}
+        legacy = {"schema_version": 9, "host": HOST_KEY, "domains": {}}
+        clean = _H._build_v11_goal(policy_tar_bytes=self.pol, files={text_p: text_e}, trees={"sk": tree_e})
+        dirty = _H._build_v11_goal(policy_tar_bytes=self.pol, files={text_p: text_e, bin_p: bin_e})
+        ann, _ = self._bump(legacy, clean, 9, 11)
+        self.assertEqual(ann["display_completeness"], {"complete": True, "reasons": []})
+        self.assertEqual([k for k in ann["file_diffs"] if k.endswith("a.txt")], [f"dotfiles/{text_p}"])
+        self.assertIn("hello", ann["file_diffs"][f"dotfiles/{text_p}"])
+        self.assertIn("tree text", json.dumps(ann["tree_diffs"]))
+        ann, _ = self._bump(legacy, dirty, 9, 11)
+        self.assertEqual(_DC.from_doc(ann["display_completeness"]).reason_codes(), ("file:content_binary",))
+        self.assertIn(f"dotfiles/{text_p}", ann["file_diffs"])  # the clean sibling is still shown
+        # a legacy baseline that already lists the same binary entry must NOT hide it: nothing of it was ever shown under v11
+        legacy_with_bin = {
+            "schema_version": 9, "host": HOST_KEY,
+            "domains": {"dotfiles": {"coverage": "comprehensive", "entries": {"file": {bin_p: bin_e}}}},
+        }
+        ann, _ = self._bump(legacy_with_bin, dirty, 9, 11)
+        self.assertEqual(_DC.from_doc(ann["display_completeness"]).reason_codes(), ("file:content_binary",))
+        # a baseline with no usable schema_version is never treated as a v11 baseline
+        ann, _ = self._bump({"domains": {}}, dirty, 9, 11)
+        self.assertEqual(_DC.from_doc(ann["display_completeness"]).reason_codes(), ("file:content_binary",))
+
+    def test_version_bump_between_v11_goals_pairs_entries_and_ignores_retained_unchanged_ones(self) -> None:
+        """Round 5 (`v11 -> v12+`): the baseline already holds v11 entries, so an unchanged retained binary does not block a
+        pure schema bump, while an added, modified or removed entry is still rendered and counted."""
+        keep_p, add_p, mod_p, gone_p = (os.fspath(self.home / n) for n in ("keep.bin", "add.txt", "mod.txt", "gone.txt"))
+        keep, mod_old, mod_new = self._file_entry(b"\xff\xfe\x00 retained"), self._file_entry(b"old\n"), self._file_entry(b"new\n")
+        add, gone = self._file_entry(b"added\n"), self._file_entry(b"gone\n")
+        base = _H._build_v11_goal(policy_tar_bytes=self.pol, files={keep_p: keep, mod_p: mod_old, gone_p: gone})
+        prop = _H._build_v11_goal(policy_tar_bytes=self.pol, files={keep_p: keep, mod_p: mod_new, add_p: add})
+        ann, _ = self._bump(base, prop, 11, 12)
+        self.assertEqual(ann["display_completeness"], {"complete": True, "reasons": []})
+        self.assertEqual(
+            sorted(k.rsplit("/", 1)[1] for k in ann["file_diffs"]), ["add.txt", "gone.txt", "mod.txt"], ann["file_diffs"].keys()
+        )
+        self.assertNotIn("keep.bin", "".join(ann["file_diffs"]))
+        # pure schema bump: nothing changed at all
+        ann, _ = self._bump(base, base, 11, 12)
+        self.assertEqual(ann["display_completeness"], {"complete": True, "reasons": []})
+        self.assertEqual(ann["file_diffs"], {})
+        # an ADDED binary is still a gap, and so is REMOVING one (its old bytes cannot be shown)
+        added_bin = _H._build_v11_goal(
+            policy_tar_bytes=self.pol, files={keep_p: keep, os.fspath(self.home / "new.bin"): self._file_entry(b"\xff\x00 new")}
+        )
+        ann, _ = self._bump(base, added_bin, 11, 12)
+        self.assertIn("file:content_binary", _DC.from_doc(ann["display_completeness"]).reason_codes())
+        only_text = _H._build_v11_goal(policy_tar_bytes=self.pol, files={mod_p: mod_old, gone_p: gone})
+        ann, _ = self._bump(base, only_text, 11, 12)
+        self.assertEqual(_DC.from_doc(ann["display_completeness"]).reason_codes(), ("file:content_binary",))
 
     # -- trees -------------------------------------------------------------------------------------------------------
     def _tree_change(self, old_tar: bytes, new_tar: bytes) -> tuple[dict[str, Any], list[str]]:
@@ -1501,8 +1620,11 @@ class TestZeroWriteRefusalsRound3(_E2EBase):
     PIN = {"require_complete_display": True}
 
     def _cold(self, dev: Any) -> None:
-        stale = dev.state / "staging" / "tendcf-apply-abandoned"
-        stale.mkdir(parents=True, mode=0o700)
+        staging = dev.state / "staging"
+        staging.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(staging, 0o700)  # a non-private `staging/` is never cleaned, which would make the assertions below vacuous
+        stale = staging / "tendcf-apply-abandoned"
+        stale.mkdir(mode=0o700)
         (stale / ".active.lock").write_bytes(b"")
         (stale / "payload").write_bytes(b"stale\n")
         os.unlink(dev.state / "lock")
@@ -1660,11 +1782,23 @@ class TestZeroWriteRefusalsRound3(_E2EBase):
 
     # -- Round 4: contended / invalid lock files, clock_fn, TOCTOU ------------------------------------------------------
     def _plant_stale_staging(self, dev: Any) -> Path:
-        stale = dev.state / "staging" / "tendcf-apply-abandoned"
-        stale.mkdir(parents=True, mode=0o700)
+        # `staging/` itself must be private (`0o700`) or the cleanup refuses to touch it: `mkdir(parents=True, mode=...)` would
+        # create the PARENT with the default mode and make every "the stale dir survived" assertion vacuous.
+        staging = dev.state / "staging"
+        staging.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(staging, 0o700)
+        stale = staging / "tendcf-apply-abandoned"
+        stale.mkdir(mode=0o700)
         (stale / ".active.lock").write_bytes(b"")
         (stale / "payload").write_bytes(b"stale\n")
         return stale
+
+    def test_the_planted_stale_staging_is_reclaimable_so_survival_assertions_are_not_vacuous(self) -> None:
+        with _env(), _no_carve_out():
+            dev, _calls, _out = self._round4_fixture()
+            stale = self._plant_stale_staging(dev)
+            self.assertTrue(_DV._cleanup_abandoned_staging(dev.state / "staging", nonblocking=True))
+            self.assertFalse(os.path.lexists(stale), "the cleanup did not reclaim the planted dir: the fixture proves nothing")
 
     @contextlib.contextmanager
     def _hold_exclusive_state_lock(self, dev: Any) -> Any:
@@ -1675,25 +1809,28 @@ class TestZeroWriteRefusalsRound3(_E2EBase):
         finally:
             os.close(fd)
 
-    def _calls(self, dev: Any, rel2: Path, record: bytes, hold_id: str, briefing_sha: str, out: Path) -> dict[str, Any]:
+    def _calls(
+        self, dev: Any, rel2: Path, record: bytes, hold_id: str, briefing_sha: str, out: Path, *, is_bundle: bool = False
+    ) -> dict[str, Any]:
         proj, pol = out / "proj.json", out / "policy-link"
+        b = {"is_bundle": True} if is_bundle else {}
         return {
-            "propose": functools.partial(self.propose, dev, rel2, lock_timeout=0.3),
+            "propose": functools.partial(self.propose, dev, rel2, lock_timeout=0.3, **b),
             "accept": functools.partial(
                 _DV.accept_release, dev.state, release_source=rel2, record_bytes=record, projection_out=proj,
-                policy_symlink=pol, lock_timeout=0.3, **self.kw,
+                policy_symlink=pol, lock_timeout=0.3, **b, **self.kw,
             ),
             "hold-confirm": functools.partial(
                 _DV.confirm_hold_display_for_device, dev.state, release_source=rel2, briefing_sha256=briefing_sha,
-                hold_id=hold_id, lock_timeout=0.3, **self.kw,
+                hold_id=hold_id, lock_timeout=0.3, **b, **self.kw,
             ),
             "hold-complete": functools.partial(
                 _DV.complete_hold_for_device, dev.state, release_source=rel2, hold_id=hold_id, projection_out=proj,
-                lock_timeout=0.3, **self.kw,
+                lock_timeout=0.3, **b, **self.kw,
             ),
         }
 
-    def _round4_fixture(self) -> tuple[Any, dict[str, Any], Path]:
+    def _round4_fixture(self, *, pin: bool = True, bundle: bool = False) -> tuple[Any, dict[str, Any], Path]:
         """A pinned 33-hunk device plus a per-change record and a pending hold, each call bounded to 0.3 s of lock wait."""
         dev = self._device(33, None)
         nonce = _enroll_grant(dev, "hold-window")
@@ -1704,11 +1841,18 @@ class TestZeroWriteRefusalsRound3(_E2EBase):
             dev.state, release_source=rel2, record_bytes=_standing_application(dev, nonce, b"v2\n"), **self.kw
         )["hold_id"]
         briefing_sha = _DV.render_hold_briefing_for_device(dev.state, release_source=rel2, **self.kw)["briefing_sha256"]
-        dev.rewrite_config(require_complete_display=True)
+        if pin:
+            dev.rewrite_config(require_complete_display=True)
         out = dev.root / "out"
         out.mkdir(mode=0o700)
         shutil.rmtree(dev.state / "quarantine", ignore_errors=True)
-        return dev, self._calls(dev, rel2, record, hold_id, briefing_sha, out), out
+        shutil.rmtree(dev.state / "staging", ignore_errors=True)  # Round 5: the fixture starts with NO staging dir / .coord.lock
+        source = rel2
+        if bundle:
+            source = dev.root / "release.bundle"
+            source.write_bytes(_DV.bundle_host_release(rel2, host_id=_U.HOST_ID))
+        self.round5_release = rel2
+        return dev, self._calls(dev, source, record, hold_id, briefing_sha, out, is_bundle=bundle), out
 
     def test_malformed_approval_record_on_a_pinned_device_keeps_its_structured_error(self) -> None:
         """Round 4: the preflight parses the record outside the locked path's `_map_enforcement_error`; it must not leak the
@@ -1765,6 +1909,7 @@ class TestZeroWriteRefusalsRound3(_E2EBase):
                     # the refusal came from the read-only preflight: no mutating staging directory was ever created
                     self.assertNotIn(False, staged_modes, f"{name} created durable staging while the lock was busy")
                     self.assertEqual(cm.exception.code, "lock_timeout", f"{name}: {cm.exception}")
+                    self.assertEqual(cm.exception.exit_code, _DV.EXIT_LOCK_TIMEOUT, f"{name}: lock refusals exit with 4")
                     self.assertEqual(_core_snapshot(dev.state, dev.anchor), before, f"{name} wrote while the lock was busy")
                     self.assertTrue((stale / "payload").exists(), f"{name} deleted the stale staging")
                     self.assertEqual(os.listdir(out), [], f"{name} created output locks")
@@ -1829,6 +1974,123 @@ class TestZeroWriteRefusalsRound3(_E2EBase):
                         # the live staging copy of the refused call was removed again; nothing else changed
                         self.assertEqual(sorted(set(os.listdir(dev.state / "staging")) - {".coord.lock"}), ["tendcf-apply-abandoned"], name)
                         del before
+
+    # -- Round 5: the pin is re-read under the exclusive lock; one off-state staged candidate; no durable staging artifact ----
+    @contextlib.contextmanager
+    def _flip_pin_after_preflight(self, dev: Any, *, mutate: Any | None = None) -> Any:
+        """The device was UNPINNED when the shared preflight looked, and is pinned by the time the exclusive lock is taken."""
+        real = _DV._pinned_display_preflight_readonly
+        seen: list[Any] = []
+
+        def preflight_then_flip(*a: Any, **k: Any) -> Any:
+            seen.append((a, k))
+            out = real(*a, **k)  # the device is unpinned here: no decision, no refusal
+            dev.rewrite_config(require_complete_display=True)
+            if mutate is not None:
+                mutate()
+            return out
+
+        with mock.patch.object(_DV, "_pinned_display_preflight_readonly", preflight_then_flip):
+            yield seen
+
+    def test_a_pin_turned_on_between_staging_and_the_exclusive_lock_still_refuses_before_any_durable_write(self) -> None:
+        for planted in (False, True):
+            for bundle in (False, True):
+                with _env(), _no_carve_out():
+                    dev, calls, out = self._round4_fixture(pin=False, bundle=bundle)
+                    stale = self._plant_stale_staging(dev) if planted else None
+                    for name, call in calls.items():
+                        label = f"{name} planted={planted} bundle={bundle}"
+                        with self.subTest(label):
+                            dev.rewrite_config(require_complete_display=False)
+                            self.assertEqual(os.path.lexists(dev.state / "staging" / ".coord.lock"), False, label)
+                            before = _core_snapshot(dev.state, dev.anchor)  # includes `.coord.lock` and `staging/` when present
+                            with self._flip_pin_after_preflight(dev) as seen:
+                                with self.assertRaises(_DV.DeviceValidateError) as cm:
+                                    call()
+                            self.assertEqual(len(seen), 1, f"{label}: the preflight did not run")
+                            self.assertEqual(cm.exception.code, "display_incomplete", f"{label}: {cm.exception}")
+                            dev.rewrite_config(require_complete_display=True)  # the flip itself is the only legitimate change
+                            after = _core_snapshot(dev.state, dev.anchor)
+                            changed = sorted(k for k in set(after) | set(before) if after.get(k) != before.get(k))
+                            self.assertEqual([k for k in changed if "device-config" not in k], [], f"{label}: durable writes {changed}")
+                            self.assertEqual(os.listdir(out), [], f"{label}: output locks were created")
+                            self.assertFalse(os.path.lexists(dev.state / "quarantine"), label)
+                            if planted:
+                                self.assertTrue((stale / "payload").exists(), f"{label}: the stale staging was reclaimed")
+                            else:
+                                self.assertFalse(os.path.lexists(dev.state / "staging"), f"{label}: a staging dir appeared")
+
+    def test_the_gate_decides_on_the_one_staged_candidate_not_on_a_second_read_of_the_bundle_path(self) -> None:
+        """A bundle path whose content is swapped after the preflight cannot change what is decided or verified: the candidate
+        is staged once (off-state), and preflight, locked gate and locked verification all use that same directory."""
+        for name in ("propose", "accept", "hold-confirm", "hold-complete"):
+            with self.subTest(call=name):
+                self._check_one_staged_candidate(name)
+
+    def _check_one_staged_candidate(self, name: str) -> None:
+        with _env(), _no_carve_out():
+            dev, calls, out = self._round4_fixture(pin=False, bundle=True)
+            bundle_path = calls[name].keywords.get("release_source") or calls[name].args[1]
+            real_stage = _DV._staged_release_dir
+            stages: list[dict[str, Any]] = []
+            dirs: dict[str, Path] = {}
+
+            def spy_stage(*a: Any, **k: Any) -> Any:
+                stages.append(dict(k))
+                return real_stage(*a, **k)
+
+            real_decide = _DV._pinned_display_decide
+
+            def spy_decide(abs_state: Path, **k: Any) -> Any:
+                dirs.setdefault("decide", k["release_dir"])
+                return real_decide(abs_state, **k)
+
+            def swap() -> None:
+                Path(bundle_path).write_bytes(b"not a bundle any more")
+
+            hostile_tmp = dev.state / "tmp-inside-state"
+            hostile_tmp.mkdir(mode=0o700)
+            with mock.patch.object(_DV, "_staged_release_dir", spy_stage), mock.patch.object(
+                _DV, "_pinned_display_decide", spy_decide
+            ), mock.patch.dict(os.environ, {"TMPDIR": os.fspath(hostile_tmp)}), mock.patch.object(
+                tempfile, "tempdir", os.fspath(hostile_tmp)  # `tempfile` caches its default dir after the first use
+            ), self._flip_pin_after_preflight(
+                dev, mutate=swap
+            ) as seen:
+                with self.assertRaises(_DV.DeviceValidateError) as cm:
+                    calls[name]()
+            # even with `TMPDIR` pointing INSIDE the state dir the candidate is staged outside it
+            self.assertFalse(Path(dirs["decide"]).resolve().is_relative_to(dev.state.resolve()), dirs["decide"])
+            self.assertEqual(os.listdir(hostile_tmp), [], name)
+            self.assertEqual(cm.exception.code, "display_incomplete", f"{name}: {cm.exception}")
+            self.assertEqual(len(stages), 1, f"{name} staged the candidate more than once")
+            self.assertTrue(stages[0].get("off_state") and stages[0].get("read_only"), stages)
+            self.assertIs(seen[0][1]["release_dir"], dirs["decide"], f"{name}: preflight and locked gate saw different dirs")
+            self.assertEqual(os.listdir(out), [], name)
+            self.assertFalse(os.path.lexists(dev.state / "staging"), name)
+
+    def test_a_refusal_under_the_exclusive_lock_on_a_cold_state_dir_creates_only_the_lock_file(self) -> None:
+        """Documents the one durable effect that cannot be avoided: taking the EXCLUSIVE lock (the thing that serializes
+        against a concurrent pin) creates and `fchmod`s an absent `<state_dir>/lock`. Nothing else is written."""
+        with _env(), _no_carve_out():
+            dev, calls, out = self._round4_fixture(pin=False)
+            for name, call in calls.items():
+                with self.subTest(call=name):
+                    dev.rewrite_config(require_complete_display=False)
+                    if os.path.lexists(dev.state / "lock"):
+                        os.unlink(dev.state / "lock")
+                    before = _core_snapshot(dev.state, dev.anchor)
+                    with self._flip_pin_after_preflight(dev):
+                        with self.assertRaises(_DV.DeviceValidateError) as cm:
+                            call()
+                    self.assertEqual(cm.exception.code, "display_incomplete", f"{name}: {cm.exception}")
+                    dev.rewrite_config(require_complete_display=True)
+                    after = _core_snapshot(dev.state, dev.anchor)
+                    changed = sorted(k for k in set(after) | set(before) if after.get(k) != before.get(k) and "device-config" not in k)
+                    self.assertEqual(changed, ["device:state/lock"], f"{name}: {changed}")
+                    self.assertEqual(stat.S_IMODE(os.stat(dev.state / "lock").st_mode), 0o600)
+                    self.assertEqual(os.listdir(out), [], name)
 
 
 def _tamper_active_meta(dev: Any, **changes: Any) -> None:
@@ -2168,6 +2430,7 @@ class TestLegacyGenerationClassificationRound4(unittest.TestCase):
         self.addCleanup(td.cleanup)
         kr = _H._make_tuf_keyring()
         pol = _H._build_tar({"promises.cf": (0o644, b"# ok\n")}, prefix="policy/")
+        self._kr, self._pol = kr, pol
         state, anchor = root / "state", root / "anchor.json"
         _DV.init_device_state(
             state, bootstrap_root_bytes=kr["root_v1"], host_id="mac-legacy", host_key=HOST_KEY, max_schema_version=11,
@@ -2243,6 +2506,54 @@ class TestLegacyGenerationClassificationRound4(unittest.TestCase):
                 self.assertEqual(got["run"].details["display_incomplete_reasons"], ["generation:display_evidence_unauthenticated"])
                 self.assertIn("integrity_error", got["doctor_codes"])
                 self.assertEqual(got["halt"], "integrity")
+
+    def test_v9_to_v11_readoption_on_a_pinned_device_inventories_the_whole_v11_goal(self) -> None:
+        """Round 5: the exact recovery path the missing-evidence error prescribes. `compute_authoritative_diff` carries no
+        `hunks` on a `version_bump`, so the renderer must inventory every proposed v11 entry itself: a binary file is refused
+        with `file:content_binary`, a clean text file is rendered in `file_diffs` and the release is accepted."""
+        with _env():
+            state, anchor = self._legacy_device(9)
+            home = state.parent / "home"
+            home.mkdir()
+            kw = {"allow_same_fs_anchor": True, "now": NOW}
+            domains = ["device-trust", "dotfiles"]
+            path = os.fspath(home / "f.dat")
+
+            def release(label: str, raw: bytes) -> Path:
+                entry = {
+                    "state": "present", "bundle": "dotfiles", "owner": CUR_USER, "group": CUR_GROUP, "mode": "0644",
+                    "conflict_policy": "refuse", "content": {"blob": {"sha256": _sha(raw), "size_bytes": len(raw)}},
+                }
+                goal = _H._build_v11_goal(policy_tar_bytes=self._pol, files={path: entry})
+                rel = state.parent / f"rel-v11-{label}"
+                _H._write_v11_release_dir(
+                    rel, kr=self._kr, version=2, host_id="mac-legacy", policy_tar_bytes=self._pol, goal_doc=goal,
+                    blobs={_sha(raw): raw},
+                )
+                return rel
+
+            rel_bin = release("binary", b"\xff\xfe\x00 binary")
+            before = _core_snapshot(state, anchor)
+            for call in (
+                lambda: _DV.propose_release(state, release_source=rel_bin, is_readoption=True, confirmed_domains=domains, **kw),
+                lambda: _DV.preview_release(state, release_source=rel_bin, is_readoption=True, confirmed_domains=domains, **kw),
+            ):
+                with self.assertRaises(_DV.DeviceValidateError) as cm:
+                    call()
+                self.assertEqual(cm.exception.code, "display_incomplete", cm.exception)
+                self.assertIn("file:content_binary", str(cm.exception))
+            self.assertEqual(_core_snapshot(state, anchor), before, "the refused re-adoption wrote something")
+
+            rel_txt = release("text", b"hello readoption\n")
+            prop = _DV.propose_release(state, release_source=rel_txt, is_readoption=True, confirmed_domains=domains, **kw)
+            v11 = prop["briefing"]["v11_briefing"]
+            self.assertEqual(v11["display_completeness"], {"complete": True, "reasons": []})
+            self.assertIn("hello readoption", v11["file_diffs"][f"dotfiles/{path}"])
+            record = _per_change_record(prop, seq=2, briefing=True)
+            res = _DV.accept_release(
+                state, release_source=rel_txt, record_bytes=record, is_readoption=True, confirmed_domains=domains, **kw
+            )
+            self.assertEqual(res["status"], "applied", res)
 
     def test_the_v11_prerequisite_is_only_named_for_a_legacy_active_generation(self) -> None:
         legacy = _DV._display_evidence_missing_error(active_schema_version=9)

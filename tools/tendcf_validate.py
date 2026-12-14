@@ -10255,8 +10255,17 @@ def _staged_release_dir(
     lock_timeout: float,
     preview_only: bool = False,
     bootstrap_config: DeviceConfig | None = None,
+    off_state: bool = False,
 ) -> Iterator[tuple[DeviceConfig, Path, str | None]]:
-    """Unpack any unsigned per-host bundle BEFORE taking `<state_dir>/lock` (Fable L9 + Astra H2)."""
+    """Unpack any unsigned per-host bundle BEFORE taking `<state_dir>/lock` (Fable L9 + Astra H2).
+
+    `off_state=True` (#204 N6/E10, used by the four mutating entry points) stages the bundle ONCE into a private `0o700`
+    temporary directory OUTSIDE `state_dir` (`_preview_temp_parent`), exactly as `preview` does: it creates neither
+    `<state_dir>/staging/` nor its `.coord.lock`, so a refusal that is decided later under the exclusive state lock (the
+    pin was turned on, or the baseline changed, after the shared preflight) leaves no durable staging artifact behind.
+    The same staged directory is then used by the preflight, the locked completeness gate and the locked verification /
+    commit, so the bytes a decision is made on are the bytes that are verified and activated.
+    """
     cfg_pre = bootstrap_config if bootstrap_config is not None else _load_device_config(abs_state)
     if not is_bundle:
         if not isinstance(release_source, Path):
@@ -10270,7 +10279,8 @@ def _staged_release_dir(
         return
 
     staging_parent: str | None = None
-    bundle_check_ancestors = not (read_only or preview_only)
+    ephemeral = preview_only or off_state
+    bundle_check_ancestors = not (read_only or ephemeral)
     if bundle_check_ancestors:
         staging_root = abs_state / "staging"
         _ensure_owned_private_dir(staging_root, mode=0o700, label="staging")
@@ -10278,7 +10288,7 @@ def _staged_release_dir(
     with _locked_staging_dir(
         staging_parent,
         timeout_seconds=lock_timeout,
-        ephemeral_parent=_preview_temp_parent(abs_state) if preview_only else None,
+        ephemeral_parent=_preview_temp_parent(abs_state) if ephemeral else None,
     ) as tmp_dir:
         if isinstance(release_source, bytes):
             bundle_bytes = release_source
@@ -11910,8 +11920,18 @@ def _pinned_display_decide_if_pinned(
     record_bytes: bytes | None = None,
     display_confirmed: bool = False,
 ) -> None:
-    """Locked-path gate: on a `require_complete_display` device, decide display completeness before cleanup/output locks."""
-    if not cfg_pre.require_complete_display:
+    """Locked-path gate: on a `require_complete_display` device, decide display completeness before cleanup/output locks.
+
+    Runs while the EXCLUSIVE state lock is held, so it reads the pin from `device-config.json` NOW. The `cfg_pre` captured
+    before the lock is stale by design: the owner may have turned the pin on while this process waited for the lock, and
+    branching on the stale value would run the cleanup and output locks of a device that is now pinned. A config that
+    cannot be loaded is left for the locked path to report with its own error.
+    """
+    try:
+        cfg_locked = _load_device_config_if_present(abs_state)
+    except DeviceValidateError:
+        return
+    if cfg_locked is None or not cfg_locked.require_complete_display:
         return
     _pinned_display_decide(
         abs_state,
@@ -11938,8 +11958,8 @@ def _pinned_display_preflight_readonly(
     abs_state: Path,
     *,
     kind: str,
-    release_source: Path | bytes,
-    is_bundle: bool,
+    cfg_pre: DeviceConfig,
+    release_dir: Path,
     revoked_versions: Sequence[int],
     lock_timeout: float,
     now: datetime.datetime | None,
@@ -11950,18 +11970,24 @@ def _pinned_display_preflight_readonly(
 ) -> None:
     """N6/E10 (#204): refuse a display-incomplete release on a `require_complete_display` device BEFORE any durable write.
 
-    Runs ahead of every mutating step of `propose` / `accept` / `hold-confirm` / `hold-complete`: the exclusive state lock
-    (which creates and `fchmod`s `<state_dir>/lock`), the `staging/` directory and its abandoned-staging cleanup, the output
-    locks next to `projection_out` / `policy_symlink`, the mutating approval store and parity check, and the quarantine copy.
-    It verifies the release with the same read-only machinery as `preview` / `hold-show`, holding a SHARED state lock for
-    the whole decision (none when the lock file does not exist yet, i.e. a cold `state_dir`), and applies the SAME verdict
-    the locked path later applies.
+    Runs on the release the caller ALREADY staged off-state (`_staged_release_dir(off_state=True)`: one private temporary
+    copy outside `state_dir`, shared with the locked gate and the locked verification / commit), ahead of every mutating
+    step of `propose` / `accept` / `hold-confirm` / `hold-complete`: the exclusive state lock (which creates and `fchmod`s
+    `<state_dir>/lock` when it is absent), the abandoned-staging cleanup, the output locks next to `projection_out` /
+    `policy_symlink`, the mutating approval store and parity check, and the quarantine copy. It verifies the release with
+    the same read-only machinery as `preview` / `hold-show`, holding a SHARED state lock for the whole decision (none when
+    the lock file does not exist yet, i.e. a cold `state_dir`), and applies the SAME verdict the locked path later applies.
 
-    A contended shared lock is retried for up to `lock_timeout` seconds and then refused with `lock_timeout` (the exclusive
-    lock the mutating path needs would time out the same way); it is never treated as permission to fall through into
-    staging, locks or cleanup. A lock file that exists but is a symlink, a non-regular file or foreign-owned is an
-    `integrity_error`, never an unlocked decision. Besides `display_incomplete` and those two refusals, any other condition
-    means "no decision here": the mutating path re-verifies everything under its own locks and reports its own error.
+    A contended shared lock is retried for up to `lock_timeout` seconds and then refused with `lock_timeout` (exit code
+    `EXIT_LOCK_TIMEOUT`, like every other lock refusal; the exclusive lock the mutating path needs would time out the same
+    way); it is never treated as permission to fall through into locks or cleanup. A lock file that exists but is a
+    symlink, a non-regular file or foreign-owned is an `integrity_error`, never an unlocked decision. Besides
+    `display_incomplete` and those two refusals, any other condition means "no decision here": the mutating path
+    re-verifies everything under its own locks and reports its own error.
+
+    This preflight only narrows the window: the pin and the baseline may change after it returns, so the locked gate
+    (`_pinned_display_decide_if_pinned`) decides again, on the same staged directory, under the exclusive lock and before
+    any cleanup or output lock.
     """
     cfg0 = _load_device_config_if_present(abs_state)
     if cfg0 is None or not cfg0.require_complete_display:
@@ -11971,38 +11997,27 @@ def _pinned_display_preflight_readonly(
         with _acquire_state_lock_readonly(abs_state, allow_absent=True) as locked:
             if locked:
                 try:
-                    with contextlib.ExitStack() as stack:
-                        cfg_pre, release_dir, _exclude = stack.enter_context(
-                            _staged_release_dir(
-                                abs_state,
-                                release_source=release_source,
-                                is_bundle=is_bundle,
-                                read_only=True,
-                                preview_only=True,
-                                lock_timeout=lock_timeout,
-                            )
-                        )
-                        _pinned_display_decide(
-                            abs_state,
-                            cfg_pre=cfg_pre,
-                            release_dir=release_dir,
-                            kind=kind,
-                            revoked_versions=revoked_versions,
-                            current_time=_sample_utc(now, clock_fn),
-                            is_readoption=is_readoption,
-                            record_bytes=record_bytes,
-                            display_confirmed=display_confirmed,
-                        )
+                    _pinned_display_decide(
+                        abs_state,
+                        cfg_pre=cfg_pre,
+                        release_dir=release_dir,
+                        kind=kind,
+                        revoked_versions=revoked_versions,
+                        current_time=_sample_utc(now, clock_fn),
+                        is_readoption=is_readoption,
+                        record_bytes=record_bytes,
+                        display_confirmed=display_confirmed,
+                    )
                 except DeviceValidateError as exc:
                     if exc.code == "display_incomplete":
                         raise
-                    # staging a hostile/odd release is the mutating path's job to report with its own code
                 return
         if time.monotonic() >= deadline:
             raise DeviceValidateError(
                 f"REFUSED: timed out after {lock_timeout}s waiting for the shared state lock held by an active apply or run "
                 "(display-completeness preflight; nothing was written)",
                 code="lock_timeout",
+                exit_code=EXIT_LOCK_TIMEOUT,
             )
         time.sleep(0.05)
 
@@ -12033,16 +12048,6 @@ def propose_release(
         rollback_anchor=rollback_anchor,
         rollback_anchor_path=rollback_anchor_path,
         allow_same_fs_anchor=allow_same_fs_anchor,
-    )
-    _pinned_display_preflight_readonly(
-        abs_state_prop,
-        kind="propose",
-        release_source=release_source,
-        is_bundle=is_bundle,
-        revoked_versions=revoked_versions,
-        lock_timeout=lock_timeout,
-        now=now,
-        is_readoption=is_readoption,
     )
     return _propose_or_preview_release(
         abs_state_prop,
@@ -12300,11 +12305,24 @@ def _propose_or_preview_release(
         abs_state,
         release_source=release_source,
         is_bundle=is_bundle,
-        read_only=preview_only,
+        read_only=True,
         lock_timeout=lock_timeout,
         preview_only=preview_only,
         bootstrap_config=bootstrap_config,
+        off_state=True,
     ) as (cfg_pre, release_dir, exclude_name):
+        if not preview_only and bootstrap_config is None:
+            # N6/E10 (#204): decide display completeness read-only on the single staged candidate BEFORE the exclusive state lock.
+            _pinned_display_preflight_readonly(
+                abs_state,
+                kind="propose",
+                cfg_pre=cfg_pre,
+                release_dir=release_dir,
+                revoked_versions=revoked_versions,
+                lock_timeout=lock_timeout,
+                now=now,
+                is_readoption=is_readoption,
+            )
         if bootstrap_config is not None:
             state_lock = contextlib.nullcontext(True)
         elif preview_only:
@@ -12316,16 +12334,17 @@ def _propose_or_preview_release(
                 raise DeviceValidateError("REFUSED: state lock held by active apply or run", code="busy")
             # H7: Sample production UTC clock inside lock at the decision point!
             current_time = now or datetime.datetime.now(datetime.timezone.utc)
-            if not preview_only and cfg_pre.require_complete_display:
+            if not preview_only:
                 # N6/E10 (#204): decide display completeness under the exclusive lock BEFORE the abandoned-staging cleanup
-                # (a refusal must not delete anything); the read-only preflight above only narrows this window.
-                _pinned_display_decide(
+                # (a refusal must not delete anything). The pin is re-read under the lock: the read-only preflight above only
+                # narrows this window.
+                _pinned_display_decide_if_pinned(
                     abs_state,
                     cfg_pre=cfg_pre,
                     release_dir=release_dir,
                     kind="propose",
                     revoked_versions=revoked_versions,
-                    current_time=current_time,
+                    now=current_time,
                     is_readoption=is_readoption,
                 )
             if not preview_only:
@@ -12690,27 +12709,27 @@ def accept_release(
             _require_standing_grants_allowed(gate_cfg, what=f"accept of a {gate_shape['record_kind']!r} record")
     # N6/E10 (#204): decide display completeness read-only BEFORE the staging directory, the state/output locks, abandoned
     # staging cleanup, the mutating approval store and quarantine are touched.
-    _pinned_display_preflight_readonly(
-        abs_state,
-        kind="accept",
-        release_source=release_source,
-        is_bundle=is_bundle,
-        revoked_versions=revoked_versions,
-        lock_timeout=lock_timeout,
-        now=now,
-        clock_fn=clock_fn,
-        is_readoption=is_readoption,
-        record_bytes=record_bytes,
-        display_confirmed=display_confirmed,
-    )
-
     with _staged_release_dir(
         abs_state,
         release_source=release_source,
         is_bundle=is_bundle,
-        read_only=False,
+        read_only=True,
         lock_timeout=lock_timeout,
+        off_state=True,
     ) as (cfg_pre, release_dir, exclude_name):
+        _pinned_display_preflight_readonly(
+            abs_state,
+            kind="accept",
+            cfg_pre=cfg_pre,
+            release_dir=release_dir,
+            revoked_versions=revoked_versions,
+            lock_timeout=lock_timeout,
+            now=now,
+            clock_fn=clock_fn,
+            is_readoption=is_readoption,
+            record_bytes=record_bytes,
+            display_confirmed=display_confirmed,
+        )
         with (
             _gated_after(
                 _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout),
@@ -13463,23 +13482,24 @@ def confirm_hold_display_for_device(
         allow_same_fs_anchor=allow_same_fs_anchor,
         standing="hold-window display confirmation",
     )
-    _pinned_display_preflight_readonly(
-        abs_state,
-        kind="hold-confirm",
-        release_source=release_source,
-        is_bundle=is_bundle,
-        revoked_versions=revoked_versions,
-        lock_timeout=lock_timeout,
-        now=now,
-        clock_fn=clock_fn,
-    )
     with _staged_release_dir(
         abs_state,
         release_source=release_source,
         is_bundle=is_bundle,
-        read_only=False,
+        read_only=True,
         lock_timeout=lock_timeout,
+        off_state=True,
     ) as (cfg_pre, release_dir, exclude_name):
+        _pinned_display_preflight_readonly(
+            abs_state,
+            kind="hold-confirm",
+            cfg_pre=cfg_pre,
+            release_dir=release_dir,
+            revoked_versions=revoked_versions,
+            lock_timeout=lock_timeout,
+            now=now,
+            clock_fn=clock_fn,
+        )
         with _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout):
             verify_time = _sample_utc(now, clock_fn)
             _pinned_display_decide_if_pinned(
@@ -13608,23 +13628,24 @@ def complete_hold_for_device(
     )
     abs_proj = _resolve_output_abs_path(projection_out, label="projection_out")
     abs_pol = _resolve_output_abs_path(policy_symlink, label="policy_symlink")
-    _pinned_display_preflight_readonly(
-        abs_state,
-        kind="hold-complete",
-        release_source=release_source,
-        is_bundle=is_bundle,
-        revoked_versions=revoked_versions,
-        lock_timeout=lock_timeout,
-        now=now,
-        clock_fn=clock_fn,
-    )
     with _staged_release_dir(
         abs_state,
         release_source=release_source,
         is_bundle=is_bundle,
-        read_only=False,
+        read_only=True,
         lock_timeout=lock_timeout,
+        off_state=True,
     ) as (cfg_pre, release_dir, exclude_name):
+        _pinned_display_preflight_readonly(
+            abs_state,
+            kind="hold-complete",
+            cfg_pre=cfg_pre,
+            release_dir=release_dir,
+            revoked_versions=revoked_versions,
+            lock_timeout=lock_timeout,
+            now=now,
+            clock_fn=clock_fn,
+        )
         with (
             _gated_after(
                 _acquire_state_lock(abs_state, nonblocking=False, timeout_seconds=lock_timeout),

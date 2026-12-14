@@ -2079,11 +2079,20 @@ def _extract_declared_dest_norm_keys(goal_doc: Mapping[str, Any] | None) -> set[
 
 
 def _hunk_side_is_renderable(side: Any, scope: str) -> bool:
-    """A hunk side is a Mapping entry whose `present` state names a real `sha256` (file: `content.blob.sha256`; tree: `sha256`)."""
+    """A hunk side is a Mapping entry with an explicit, contract-valid `state`.
+
+    `v11_contract.validate_goal_entries`: a `file` entry is `present` or `absent` (tombstone); an `artifact-tree` entry is
+    only ever `present`. A `present` side must name a real `sha256` (file: `content.blob.sha256`; tree: `sha256`). A missing
+    or unrecognized `state` (`{}`, `{"state": "bogus"}`) is non-renderable: it would otherwise derive no digest and read as
+    "unchanged".
+    """
     if not isinstance(side, Mapping):
         return False
-    if side.get("state") != "present":
-        return True
+    state = side.get("state")
+    if state == "absent":
+        return scope == "file"
+    if state != "present":
+        return False
     if scope == "file":
         content = side.get("content")
         blob = content.get("blob") if isinstance(content, Mapping) else None
@@ -2144,11 +2153,39 @@ def render_v11_briefing_annotations(
     file_targets: list[tuple[str, str, Mapping[str, Any] | None, Mapping[str, Any] | None]] = []
     tree_targets: list[tuple[str, str, Mapping[str, Any] | None, Mapping[str, Any] | None]] = []
 
-    has_diff_hunks = diff is not None and isinstance(diff.get("hunks"), Mapping) and bool(diff.get("hunks"))
-    if has_diff_hunks:
-        assert diff is not None
-        for dom_name in sorted(diff["hunks"].keys()):
-            kinds = diff["hunks"][dom_name]
+    def _inventory_all(
+        base_doc: Mapping[str, Any] | None,
+    ) -> None:
+        """Queue every non-`device-trust` `file` / `artifact-tree` entry of the union of `base_doc` and the proposed goal.
+
+        With `base_doc=None` every proposed entry is new (`old=None`). With a baseline, entries are PAIRED so that an added,
+        modified or removed entry is rendered while an unchanged retained one (`old_sha == new_sha`) is skipped.
+        """
+        base_domains = (base_doc or {}).get("domains") if base_doc is not None else None
+        base_domains = base_domains if isinstance(base_domains, Mapping) else {}
+        for dom_name in sorted(set(prop_domains.keys()) | set(base_domains.keys())):
+            if dom_name == "device-trust":
+                continue
+            for bucket_name, target_list in (("file", file_targets), ("artifact-tree", tree_targets)):
+                new_bucket = _entries_bucket(prop_domains.get(dom_name), bucket_name)
+                old_bucket = _entries_bucket(base_domains.get(dom_name), bucket_name)
+                for ident in sorted(set(new_bucket.keys()) | set(old_bucket.keys())):
+                    target_list.append((dom_name, ident, old_bucket.get(ident), new_bucket.get(ident)))
+
+    def _entries_bucket(dom: Any, bucket_name: str) -> Mapping[str, Any]:
+        entries = dom.get("entries") if isinstance(dom, Mapping) else None
+        bucket = entries.get(bucket_name) if isinstance(entries, Mapping) else None
+        return bucket if isinstance(bucket, Mapping) else {}
+
+    baseline_sv = baseline_goal.get("schema_version") if baseline_goal is not None else None
+    if diff is not None and "hunks" in diff:
+        # 1. Same-version update: the authoritative diff carries per-entry hunks (an empty mapping is zero entry hunks).
+        hunks = diff["hunks"]
+        if not isinstance(hunks, Mapping):
+            display_gaps.append((_V11C.GAP_ENTRY_NON_RENDERABLE, "hunks", 1))  # a PRESENT malformed `hunks` is never "no change"
+            hunks = {}
+        for dom_name in sorted(hunks.keys()):
+            kinds = hunks[dom_name]
             if not isinstance(kinds, Mapping):
                 display_gaps.append((_V11C.GAP_ENTRY_NON_RENDERABLE, "hunks", 1))
                 continue
@@ -2168,17 +2205,20 @@ def render_v11_briefing_annotations(
                     else:
                         display_gaps.append((_V11C.GAP_ENTRY_NON_RENDERABLE, gap_scope, 1))
     elif baseline_goal is None:
-        # FIRST ADOPTION (no baseline): every proposed entry is new, so inventory them all. An UPDATE (a baseline exists) whose
-        # authoritative diff carries no hunks (coverage-only changes) has no entry changes: it never re-inventories the
-        # retained, unchanged files and trees.
-        for dom_name in sorted(prop_domains.keys()):
-            if dom_name == "device-trust":
-                continue
-            entries = (prop_domains[dom_name] or {}).get("entries") or {}
-            for fpath, fbody in sorted((entries.get("file") or {}).items()):
-                file_targets.append((dom_name, fpath, None, fbody))
-            for tid, tbody in sorted((entries.get("artifact-tree") or {}).items()):
-                tree_targets.append((dom_name, tid, None, tbody))
+        # 2. FIRST ADOPTION (no baseline): every proposed entry is new, so inventory them all.
+        _inventory_all(None)
+    elif diff is not None and "version_bump" in diff:
+        # 3. SCHEMA MIGRATION: `compute_authoritative_diff` deliberately omits `hunks` on a `version_bump` (the diff carries
+        # neither hunks nor coverage changes), so the entry changes must be derived here from the goals themselves.
+        if isinstance(baseline_sv, int) and not isinstance(baseline_sv, bool) and baseline_sv >= 11:
+            # v11 -> v12+: the baseline already holds v11 entries; pair them so an unchanged retained binary never blocks a
+            # pure schema bump while an added / modified / removed entry is still rendered and counted.
+            _inventory_all(baseline_goal)
+        else:
+            # v9 -> v11 re-adoption: none of the baseline's entries was ever displayed under v11, so inventory ALL of the
+            # proposed entries as new (`old=None`), exactly as first adoption does.
+            _inventory_all(None)
+    # 4. Same-version update with no `hunks` key (coverage-only): no entry changed, so nothing is re-inventoried.
 
     for dom_name, fpath, old_e, new_e in file_targets:
         old_sha = (
