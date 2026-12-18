@@ -122,10 +122,25 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _has_group_or_world_writable_ancestor(path: str) -> bool:
+    """Independent os.lstat check for unsafe writable ancestors (sticky 0o1000 allowed only above immediate parent)."""
+    cur = os.path.dirname(path)
+    is_immediate = True
+    while True:
+        mode = stat.S_IMODE(os.lstat(cur).st_mode)
+        if (mode & 0o022) and (is_immediate or not (mode & stat.S_ISVTX)):
+            return True
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
+        is_immediate = False
+
+
 class Fixture:
     """A synthetic account home, state dir, stub validator bundle and a fake interpreter, all under one private root."""
 
-    def __init__(self, tc: unittest.TestCase, parent: "str | None" = None) -> None:
+    def __init__(self, tc: unittest.TestCase, parent: "str | None" = None, *, use_real_python_only: bool = False) -> None:
         self._tc = tc
         self.base = os.path.realpath(tempfile.mkdtemp(prefix="ula-test-", dir=parent))
         tc.addCleanup(shutil.rmtree, self.base, True)
@@ -144,7 +159,28 @@ class Fixture:
             self.write(self.vdir + "/" + name, module_text(name), 0o600)
         self.config(apply_user_stdout={"status": "applied", "generation": "gen-1"})
         self.refreeze()
-        self.python = os.path.realpath(sys.executable)
+        real_py = os.path.realpath(sys.executable)
+        self.python = real_py
+        py_patch: "mock._patch | None" = None
+        if not use_real_python_only:
+            # On macOS developer hosts whose interpreter lives under a group-writable
+            # directory (e.g. Homebrew `/opt/homebrew/Cellar` 0775 or Xcode `/Applications`
+            # 0775), production `user_launchagent.py` rightly refuses `sys.executable` as
+            # `python_unsafe`. Keep production policy untouched and fall back in hermetic
+            # tests to a private 0700 exec wrapper under `self.bindir` so the full Darwin
+            # suite (including real `libSystem` ACL checks) runs natively on macOS.
+            try:
+                fd, _st = ula._open_chain(real_py, leaf_flags=ula._FILE_FLAGS, what="interpreter")
+            except ula.LaunchAgentError as exc:
+                if not (sys.platform == "darwin" and exc.code == "path_unsafe" and _has_group_or_world_writable_ancestor(real_py)):
+                    raise
+                import shlex
+
+                self.python = self.bindir + "/python3"
+                self.write(self.python, "#!/bin/sh\nexec %s \"$@\"\n" % shlex.quote(real_py), 0o700)
+                py_patch = mock.patch.object(ula, "_resolved_running_python", return_value=self.python)
+            else:
+                os.close(fd)
         self.write_device_config()
         # The host's real `/etc` locator must never leak into a test: point it at a (initially absent) private file.
         self.locator_dir = self.mk("etc-tendcf")
@@ -154,6 +190,8 @@ class Fixture:
             mock.patch.object(ula, "boot_epoch", return_value=1700000000),
             mock.patch.object(ula, "SYSTEM_ANCHOR_LOCATOR", self.locator),
         ]
+        if py_patch is not None:
+            self.patches.append(py_patch)
         for p in self.patches:
             p.start()
             tc.addCleanup(p.stop)
@@ -674,10 +712,93 @@ class IsolatedInterpreter(Base):
         wrapper = str(REPO / "deploy" / "darwin" / "user_launchagent.py")
         cmd = [os.path.realpath(sys.executable), "-I", "-S", wrapper, "digest", "--validator-path", self.fx.validator]
         proc = subprocess.run(cmd, capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"}, cwd=self.fx.base, timeout=60)
-        self.assertEqual((proc.returncode, proc.stderr), (0, ""))
-        self.assertEqual(json.loads(proc.stdout)["validator_sha256"], self.fx.pins()["validator"])
+        if self.fx.python == os.path.realpath(sys.executable):
+            self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+            self.assertEqual(json.loads(proc.stdout)["validator_sha256"], self.fx.pins()["validator"])
+        else:
+            # Host `sys.executable` lives under an independently confirmed group/world-writable
+            # Darwin dev dir (e.g. Homebrew Cellar 0775): the wrapper still boots cleanly under
+            # `-I -S` and emits its structured fail-closed JSON identifying the interpreter.
+            self.assertEqual(proc.returncode, 1, proc.stdout)
+            err_doc = json.loads(proc.stderr)
+            self.assertEqual(err_doc["code"], "path_unsafe")
+            self.assertIn("python interpreter", err_doc.get("error", ""))
         proc = subprocess.run(cmd[:4] + ["run-once", "--help"], capture_output=True, text=True, env={}, timeout=60)
         self.assertEqual(proc.returncode, 0)
+
+    def test_fixture_does_not_mask_false_open_chain_rejection_on_safe_interpreter(self) -> None:
+        """A false _open_chain refusal on a safe interpreter (or non-path_unsafe refusal) must fail setup."""
+        orig_open = ula._open_chain
+
+        def make_injector(err_code: str) -> "tuple[list[str], object]":
+            seen: list[str] = []
+
+            def fake_open(path: str, *args: object, **kwargs: object) -> object:
+                if kwargs.get("what") == "interpreter":
+                    seen.append(path)
+                    raise ula.LaunchAgentError(err_code, "injected %s" % err_code)
+                return orig_open(path, *args, **kwargs)
+
+            return seen, fake_open
+
+        # 1. Non-Darwin platform must never fall back even if writable predicate is forced true.
+        seen, fake_open = make_injector("path_unsafe")
+        with (
+            mock.patch.object(ula, "_open_chain", side_effect=fake_open),
+            mock.patch("sys.platform", "linux"),
+            mock.patch.object(sys.modules[__name__], "_has_group_or_world_writable_ancestor", return_value=True),
+            self.assertRaises(ula.LaunchAgentError) as cm_linux,
+        ):
+            Fixture(self)
+        self.assertEqual((cm_linux.exception.code, len(seen)), ("path_unsafe", 1))
+
+        # 2. Darwin with safe ancestors must never fall back on a false path_unsafe refusal.
+        seen, fake_open = make_injector("path_unsafe")
+        with (
+            mock.patch.object(ula, "_open_chain", side_effect=fake_open),
+            mock.patch.object(ula, "_acl_guard", return_value=None),
+            mock.patch("sys.platform", "darwin"),
+            mock.patch.object(sys.modules[__name__], "_has_group_or_world_writable_ancestor", return_value=False),
+            self.assertRaises(ula.LaunchAgentError) as cm_safe_darwin,
+        ):
+            Fixture(self)
+        self.assertEqual((cm_safe_darwin.exception.code, len(seen)), ("path_unsafe", 1))
+
+        # 3. Darwin with writable ancestor must still re-raise non-path_unsafe refusals (e.g. acl_unsafe).
+        seen, fake_open = make_injector("acl_unsafe")
+        with (
+            mock.patch.object(ula, "_open_chain", side_effect=fake_open),
+            mock.patch.object(ula, "_acl_guard", return_value=None),
+            mock.patch("sys.platform", "darwin"),
+            mock.patch.object(sys.modules[__name__], "_has_group_or_world_writable_ancestor", return_value=True),
+            self.assertRaises(ula.LaunchAgentError) as cm_other_code,
+        ):
+            Fixture(self)
+        self.assertEqual((cm_other_code.exception.code, len(seen)), ("acl_unsafe", 1))
+
+    def test_writable_ancestor_helper_matches_sticky_depth_policy(self) -> None:
+        """Sticky 0o1777 is permitted strictly above the immediate parent, refused as immediate parent; non-sticky 0o0775 refused at any depth."""
+        root = self.fx.mk("sticky-depth")
+        sticky = root + "/sticky"
+        os.mkdir(sticky)
+        os.chmod(sticky, 0o1777)
+        self.addCleanup(os.chmod, sticky, 0o700)
+        # Immediate parent sticky writable -> unsafe (True).
+        self.assertTrue(_has_group_or_world_writable_ancestor(sticky + "/python3"))
+        # Sticky strictly above immediate 0o755 parent -> safe (False).
+        sub = sticky + "/sub"
+        os.mkdir(sub)
+        os.chmod(sub, 0o755)
+        self.assertFalse(_has_group_or_world_writable_ancestor(sub + "/python3"))
+        # Non-sticky group-writable strictly above immediate 0o755 parent -> unsafe (True).
+        grp_dir = root + "/group-writable"
+        os.mkdir(grp_dir)
+        os.chmod(grp_dir, 0o775)
+        self.addCleanup(os.chmod, grp_dir, 0o700)
+        grp_sub = grp_dir + "/sub"
+        os.mkdir(grp_sub)
+        os.chmod(grp_sub, 0o755)
+        self.assertTrue(_has_group_or_world_writable_ancestor(grp_sub + "/python3"))
 
 
 class U2bRunOnce(Base):
@@ -1263,12 +1384,12 @@ class PythonConsistency(Base):
 
     def test_symlinked_python_path_resolving_to_the_running_binary_is_pinned_as_resolved(self) -> None:
         link = self.fx.bindir + "/py-link"
-        os.symlink(os.path.realpath(sys.executable), link)
+        os.symlink(self.fx.python, link)
         argv = self.fx.job_argv("install")
         argv[argv.index("--python") + 1] = link
         self.assertEqual(run(argv)[0], 0)
         pa = plistlib.loads(open(self.fx.plist_path(), "rb").read())["ProgramArguments"]
-        self.assertEqual(pa[0], os.path.realpath(sys.executable))
+        self.assertEqual(pa[0], self.fx.python)
 
     def test_trampoline_shim_refused(self) -> None:
         for shim in ("/usr/bin/python3", "/usr/bin/python"):
@@ -1284,7 +1405,7 @@ class PythonConsistency(Base):
     def test_plist_program_arguments_run_with_the_python_pin(self) -> None:
         self.assertEqual(run(self.fx.job_argv("install", "--expected-python-sha256", _sha(open(self.fx.python, "rb").read())))[0], 0)
         pa = plistlib.loads(open(self.fx.plist_path(), "rb").read())["ProgramArguments"]
-        self.assertEqual(pa[:3], [os.path.realpath(sys.executable), "-I", "-S"])
+        self.assertEqual(pa[:3], [self.fx.python, "-I", "-S"])
         self.assertIn("--expected-python-sha256", pa)
         self.assertEqual(pa[pa.index("--python") + 1], pa[0])
         self.fx.commit_generation()
@@ -3111,7 +3232,7 @@ class PlistProgramArgumentsRunVerbatim(unittest.TestCase):
             self.skipTest("cannot create a scratch dir under the account home: %s" % exc)
         self.addCleanup(shutil.rmtree, parent, True)
         os.chmod(parent, 0o700)
-        fx = Fixture(self, parent=parent)
+        fx = Fixture(self, parent=parent, use_real_python_only=True)
         # The ONLY environmental conditions that may skip this test are checked here, explicitly and before `install`: the
         # wrapper's no-follow ancestor policy for the scratch dir and for the interpreter path. Everything else is a failure.
         for what, path, leaf in (("scratch dir", fx.base, ula._DIR_FLAGS), ("interpreter", fx.python, ula._FILE_FLAGS)):
