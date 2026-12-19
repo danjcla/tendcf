@@ -45,12 +45,23 @@ Existing [`architecture-DEFINITIVE-v3.md`](docs/architecture/architecture-DEFINI
    `tendcf-Eval`, redacted `adopt`, Wave 5 CAA) and `later` items.
 
 Hold at every stage: (a) never weaken silently (`INCONCLUSIVE` checks never
-pass); (b) synthesized/repaired edits never use covered signers or
-self-approval; (c) schema versions only rise monotonically (D1 `v12+` next);
-(d) automated test suites and disposable-VM harness runs (`v11_canary_pack.py`
-targeting a disposable guest) may use `TENDCF_ALLOW_SIMULATED_ANCHOR` or
-ephemeral test keys, which never run against real operator hosts; (e) follow
-Standing Rule 3 review tiers.
+pass); (b) preserve strict proposer / release-signer / approval-signer
+separation — a proposing credential or release key never self-approves its own
+output, and synthesized/repaired edits never self-approve via proposer or
+release keys or bypass `SafeguardPolicy` or `R1`/`R7`; delegated AI decisions
+use only a distinct, revocable owner-enrolled AI `covered-signer` key with
+per-change signer attribution under Schema `v11` standing-enrollment (`Design
+A`, operator rulings 2026-12-18, `fiefd` `docs/06` §6 row 19 / `map §12`
+erratum item 9) to authorize ordinary in-grant changes subject to the
+device-enforced default-on plain-English `SafeguardPolicy`, while governance
+(enrolling/widening/revoking grants, changing or disabling safeguards) and
+`R1`/`R7` (`device-trust`, `policy-tree`, schema bumps, validator state paths)
+remain permanently owner-authenticated and are never AI self-approved;
+(c) schema versions only rise monotonically (D1 `v12+` next); (d) automated
+test suites and disposable-VM harness runs (`v11_canary_pack.py` targeting a
+disposable guest) may use `TENDCF_ALLOW_SIMULATED_ANCHOR` or ephemeral test
+keys, which never run against real operator hosts; (e) follow Standing Rule 3
+review tiers.
 
 ## How these instructions are laid out (2026-12-09)
 
