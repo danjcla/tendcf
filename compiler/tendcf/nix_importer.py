@@ -48,6 +48,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -152,7 +153,11 @@ IMPORTER_CREDENTIAL_HOME_RELPATHS_FOLDED: tuple[str, ...] = (
 HOST_PRIVILEGED_ETC_RELPATHS_FOLDED: tuple[str, ...] = (
     "sudoers",
     "sudoers.d",
+    "sudo.conf",
+    "doas.conf",
     "pam.d",
+    "polkit-1",
+    "security",
     "ssh",
     "shadow",
     "gshadow",
@@ -163,16 +168,33 @@ HOST_PRIVILEGED_ETC_RELPATHS_FOLDED: tuple[str, ...] = (
     "launchd.conf",
     "paths.d",
     "ssl/private",
+    "ld.so.preload",
+    "ld.so.conf",
+    "systemd",
+    "zshenv",
+    "zprofile",
+    "bashrc",
+    "krb5.keytab",
+)
+
+# First-segment prefixes refused under /etc (covers sudoers*, ld.so.conf*, cron*, profile*).
+HOST_PRIVILEGED_ETC_PREFIXES_FOLDED: tuple[str, ...] = (
+    "sudoers",
+    "ld.so.conf",
+    "cron",
+    "profile",
 )
 
 RESERVED_PRIVILEGED_DOMAINS: frozenset[str] = frozenset({"device-trust", "supervision"})
 
 OUTPUT_OWNERSHIP_MARKER = ".tendcf-nix-import.json"
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 
 SINGLE_WRITER_DISCLOSURE_TEXT = (
-    "Imported launchd.user.agents and/or home.file entries assume the corresponding "
-    "nix-darwin or Home Manager writers are retired before activation (Mode 1 single-writer "
-    "rule, 2026-12-19 #262 rulings); running two active writers on the same host is forbidden."
+    "Imported launchd.user.agents, darwin host /etc files, systemd.user.services, and/or "
+    "home.file entries assume the corresponding nix-darwin or Home Manager writers are retired "
+    "before activation (Mode 1 single-writer rule, 2026-12-19 #262 rulings); running two active "
+    "writers on the same host is forbidden."
 )
 
 FORBIDDEN_USER_SCOPE_NAMES_FOLDED: frozenset[str] = frozenset(
@@ -207,11 +229,27 @@ _SHELL_META_RE = re.compile(r"[|;&$`><\n\r()*?~]")
 _SHELL_EXECUTABLES: frozenset[str] = frozenset(
     {"sh", "bash", "zsh", "dash", "ash", "ksh", "fish", "csh", "tcsh"}
 )
+_PASSWORD_SHORT_FLAG_CLIENTS: frozenset[str] = frozenset(
+    {"mysql", "mariadb", "sshpass", "redis-cli"}
+)
+_ARGV_WRAPPER_EXECUTABLES: frozenset[str] = frozenset(
+    {"env", "timeout", "nice", "nohup", "stdbuf", "ionice"}
+)
+_CURL_BOOL_SHORT_FLAGS: frozenset[str] = frozenset("fsSLkviINgG46qOJR")
+_PW_CLIENT_ARG_SHORT_FLAGS: dict[str, frozenset[str]] = {
+    "mysql": frozenset({"u", "h", "P", "D", "S", "e", "O"}),
+    "mariadb": frozenset({"u", "h", "P", "D", "S", "e", "O"}),
+    "sshpass": frozenset({"f", "d", "P"}),
+    "redis-cli": frozenset({"h", "n", "s", "u"}),
+}
+_PATH_REF_FLAG_SUFFIXES: tuple[str, ...] = ("-file", "_file", "-path", "_path", "-dir", "_dir")
+_PATH_REF_EXACT_FLAGS: frozenset[str] = frozenset({"ssh-key", "ssh_key"})
 
 # Secret detection patterns (`L6` opacity: matched values are NEVER echoed).
 _SECRET_KEY_TOKEN_RE = re.compile(
     r"(?:^|_)(?:"
     r"SECRET|SECRETS|TOKEN|TOKENS|PASSWORD|PASSWD|PASSPHRASE|"
+    r"PASS|PWD|PASSIN|COOKIE|COOKIES|PGPASSWORD|SSHPASS|DBPASSWORD|"
     r"APIKEY|PRIVKEY|CREDENTIAL|CREDENTIALS|BEARER|JWT|PAT|"
     r"DSN|DATABASE_URL|AUTH|AUTH_HEADER"
     r")(?:_|\Z)"
@@ -219,17 +257,31 @@ _SECRET_KEY_TOKEN_RE = re.compile(
     r"|_(?:PASS|PWD)\Z"
 )
 
+_NON_PUBLIC_SECRET_TOKEN_RE = re.compile(
+    r"(?:^|_)(?:SECRET|SECRETS|TOKEN|TOKENS|PASSWORD|PASSWD|PASSPHRASE|PRIVKEY|PRIVATE|CREDENTIAL|CREDENTIALS)(?:_|\Z)"
+)
+
 _HIGH_ENTROPY_KEY_VALUE_RE = re.compile(r"^(?:[0-9a-fA-F]{24,}|[A-Za-z0-9+/_=-]{24,})\Z")
 
 _SECRET_VALUE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile("-----" + r"BEGIN [A-Z0-9 ]*PRIVATE KEY" + "-----"),
-    re.compile(r"\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}"),
-    re.compile(r"\bsk-[A-Za-z0-9_-]{12,}"),
-    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{8,}"),
-    re.compile(r"(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}"),
-    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+    re.compile(r"(?:github_pat_|gh[pour]_|(?<![A-Za-z0-9])ghs_)[A-Za-z0-9_]{8,}"),
+    re.compile(
+        r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{12,}"
+        r"|sk-(?:(?:proj|ant)-[A-Za-z0-9_-]{8,}|(?=[A-Za-z0-9_]*[0-9_A-Z])[A-Za-z0-9_]{12,})"
+    ),
+    re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Z])"),
+    re.compile(r"xox[baprs]-[A-Za-z0-9-]{8,}"),
+    re.compile(r"(?i)(?<![A-Za-z0-9])(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}"),
+    re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
     re.compile(r"[a-z][a-z0-9+.-]*://[^/\s:@]{1,64}:[^/\s@]{3,}@"),
+)
+
+# Redaction patterns for option paths (also redact `ghs_` when glued to word characters).
+_OPAQUE_SECRET_VALUE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    _SECRET_VALUE_PATTERNS[0],
+    re.compile(r"(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}"),
+    *_SECRET_VALUE_PATTERNS[2:],
 )
 
 _CAMEL_BOUNDARY_1_RE = re.compile(r"([a-z0-9])([A-Z])")
@@ -260,6 +312,14 @@ _NON_SECRET_UNQUOTED_LITERALS: frozenset[str] = frozenset({"true", "false", "nul
 _SECRET_FILE_ASSIGN_RE = re.compile(
     r"(?m)(?:^\s*(?:-\s+)?(?:export\s+)?|[{,\[;]\s*)"
     r"(?:(?:[A-Za-z0-9_-]+\.)*(?:\"([^\r\n\"]{1,128})\"|'([^\r\n']{1,128})')|([A-Za-z0-9_.-]{1,128}))"
+    r"\s*[:=]\s*"
+    r"(?:\"((?:[^\"\\\r\n]|\\.){1,})\"|'((?:[^'\\\r\n]|\\.){1,})'|([^\s\"'#,;}\]]{4,}))"
+)
+
+_OPAQUE_SECRET_ASSIGN_RE = re.compile(
+    r"(?m)(^\s*(?:-\s+)?(?:export\s+)?|[\s{,\[;/\]]+)"
+    r"((?:[A-Za-z0-9_.-]*\.)?)"
+    r"(?:\"([^\r\n\"]{1,128})\"|'([^\r\n']{1,128})'|([A-Za-z0-9_-]{1,128}))"
     r"\s*[:=]\s*"
     r"(?:\"((?:[^\"\\\r\n]|\\.){1,})\"|'((?:[^'\\\r\n]|\\.){1,})'|([^\s\"'#,;}\]]{4,}))"
 )
@@ -631,8 +691,10 @@ class ImportOptions:
                 )
         for label, ident in (
             ("domain", effective_domain),
+            ("bundle", self.bundle),
             ("role", effective_role),
             ("user_scope_domain", self.user_scope_domain),
+            ("user_scope_bundle", self.user_scope_bundle),
         ):
             if ident in RESERVED_PRIVILEGED_DOMAINS:
                 raise NixImportError(
@@ -726,15 +788,68 @@ def _is_strict_bool(value: Any) -> bool:
     return isinstance(value, bool)
 
 
+def _redact_opaque_secret_assignments(text: str) -> str:
+    """Redact inline `key=secret` / `key:secret` assignments in option paths (including dotted values)."""
+    if "=" not in text and ":" not in text:
+        return text
+
+    def _replace(match: re.Match[str]) -> str:
+        raw_key = match.group(3) or match.group(4) or match.group(5)
+        if raw_key is None:
+            return match.group(0)
+        dot_prefix = match.group(2) or ""
+        full_key = f"{dot_prefix}{raw_key}" if match.group(5) is not None else raw_key
+        quoted_val = match.group(6) or match.group(7)
+        unquoted_val = match.group(8)
+        raw_val = quoted_val if quoted_val is not None else unquoted_val
+        if raw_val is None:
+            return match.group(0)
+        is_secret = False
+        if _looks_like_secret_key(raw_key) or _looks_like_secret_key(full_key):
+            if quoted_val is not None:
+                is_secret = bool(quoted_val.strip())
+            else:
+                is_secret = unquoted_val.lower() not in _NON_SECRET_UNQUOTED_LITERALS
+        elif any(
+            _is_high_entropy_key_assignment(raw_key, cand)
+            or _is_high_entropy_key_assignment(full_key, cand)
+            for cand in (raw_val, raw_val.replace(".", ""), *raw_val.split("."))
+        ):
+            is_secret = True
+        if not is_secret:
+            return match.group(0)
+        lead = match.group(1)
+        if dot_prefix:
+            prefix_parts = dot_prefix[:-1].split(".")
+            keep: list[str] = []
+            for part in prefix_parts:
+                if part and _looks_like_secret_key(part):
+                    break
+                keep.append(part)
+            if keep:
+                return f"{lead}{'.'.join(keep)}.<redacted-segment>"
+        return f"{lead}<redacted-segment>"
+
+    return _OPAQUE_SECRET_ASSIGN_RE.sub(_replace, text)
+
+
 def _opaque_option_path(path: str) -> str:
     """Bound and sanitize an option path for diagnostics (redacts secret-shaped segments per L6)."""
-    cleaned = _CONTROL_OR_NONCHAR_RE.sub("?", path)
+    pre_redacted = _redact_opaque_secret_assignments(path)
+    cleaned = _CONTROL_OR_NONCHAR_RE.sub("?", pre_redacted)
     segments = [
-        "<redacted-segment>" if _looks_like_secret_value(seg) else seg
+        "<redacted-segment>"
+        if (
+            "<redacted-segment>" in seg
+            or _looks_like_secret_value(seg)
+            or _regex_file_assign_contains_secret(seg)
+            or any(p.search(seg) for p in _OPAQUE_SECRET_VALUE_PATTERNS)
+        )
+        else seg
         for seg in cleaned.split(".")
     ]
-    rebuilt = ".".join(segments)
-    for pattern in _SECRET_VALUE_PATTERNS:
+    rebuilt = _redact_opaque_secret_assignments(".".join(segments))
+    for pattern in _OPAQUE_SECRET_VALUE_PATTERNS:
         if pattern.search(rebuilt):
             rebuilt = pattern.sub("<redacted-segment>", rebuilt)
     return rebuilt[:MAX_OPTION_PATH_LEN]
@@ -1015,7 +1130,7 @@ def _is_privileged_etc_relpath(relpath: str) -> bool:
     if not folded:
         return True
     first_seg = folded.split("/", 1)[0]
-    if first_seg.startswith("sudoers"):
+    if any(first_seg.startswith(prefix) for prefix in HOST_PRIVILEGED_ETC_PREFIXES_FOLDED):
         return True
     for target in HOST_PRIVILEGED_ETC_RELPATHS_FOLDED:
         if folded == target or folded.startswith(target + "/") or target.startswith(folded + "/"):
@@ -1047,9 +1162,15 @@ def _normalize_secret_key(key: str) -> str:
     return _NON_ALNUM_RUN_RE.sub("_", split_camel).strip("_").upper()
 
 
+def _is_public_key_name(norm: str) -> bool:
+    return norm == "PUBLIC_KEY" or norm.endswith("_PUBLIC_KEY") or "_PUBLIC_KEY_" in norm
+
+
 def _looks_like_secret_key(key: str) -> bool:
     normalized = _normalize_secret_key(key)
     if not normalized:
+        return False
+    if _is_public_key_name(normalized) and not _NON_PUBLIC_SECRET_TOKEN_RE.search(normalized):
         return False
     return bool(_SECRET_KEY_TOKEN_RE.search(normalized))
 
@@ -1068,6 +1189,8 @@ def _looks_like_secret_value(value: str) -> bool:
 def _is_high_entropy_key_assignment(key: str, value: str) -> bool:
     """Catch bare `key = <high-entropy token/hex>` without false-positiving short labels."""
     norm = _normalize_secret_key(key)
+    if _is_public_key_name(norm) and not _NON_PUBLIC_SECRET_TOKEN_RE.search(norm):
+        return False
     if norm != "KEY" and not norm.endswith("_KEY"):
         return False
     stripped = value.strip()
@@ -1081,11 +1204,201 @@ def _is_high_entropy_key_assignment(key: str, value: str) -> bool:
     return (has_digit and has_alpha) or (len(stripped) >= 32 and all(ch in "0123456789abcdefABCDEF" for ch in stripped))
 
 
+def _is_user_pass_value(value: str) -> bool:
+    """True iff `value` carries a non-empty password after `:` (e.g. `user:pass` or `:token`)."""
+    _user_part, sep, pass_part = value.partition(":")
+    return bool(sep) and bool(pass_part.strip())
+
+
+def _is_password_short_flag_client(exe_base: str) -> bool:
+    return exe_base.lower() in _PASSWORD_SHORT_FLAG_CLIENTS
+
+
+def _unwrap_argv_executable_base(argv: list[str]) -> str:
+    """Scan past leading command wrappers (`env`, `timeout`, `nice`, `nohup`, `stdbuf`, `ionice`)."""
+    if not argv:
+        return ""
+    idx = 0
+    n = len(argv)
+    while idx < n:
+        base = os.path.basename(argv[idx])
+        lower = base.lower()
+        if lower not in _ARGV_WRAPPER_EXECUTABLES:
+            return base
+        idx += 1
+        if lower == "env":
+            while idx < n:
+                t = argv[idx]
+                if t == "--":
+                    idx += 1
+                    while idx < n and "=" in argv[idx] and not argv[idx].startswith("-"):
+                        idx += 1
+                    break
+                if t.startswith("--"):
+                    idx += 2 if t in {"--unset", "--chdir", "--split-string", "--argv0"} else 1
+                elif t.startswith("-") and len(t) > 1:
+                    cluster = t[1:]
+                    takes_next = False
+                    for pos, ch in enumerate(cluster):
+                        if ch in "uCSPa":
+                            takes_next = pos == len(cluster) - 1
+                            break
+                    idx += 2 if takes_next else 1
+                elif "=" in t:
+                    idx += 1
+                else:
+                    break
+        elif lower == "timeout":
+            while idx < n:
+                t = argv[idx]
+                if t == "--":
+                    idx += 1
+                    break
+                if t.startswith("--"):
+                    idx += 2 if t in {"--kill-after", "--signal"} else 1
+                elif t.startswith("-") and len(t) > 1:
+                    cluster = t[1:]
+                    takes_next = False
+                    for pos, ch in enumerate(cluster):
+                        if ch in "ks":
+                            takes_next = pos == len(cluster) - 1
+                            break
+                    idx += 2 if takes_next else 1
+                else:
+                    break
+            if idx < n:
+                idx += 1
+        elif lower == "nice":
+            while idx < n:
+                t = argv[idx]
+                if t == "--":
+                    idx += 1
+                    break
+                if t in {"-n", "--adjustment"}:
+                    idx += 2
+                elif t.startswith("-") and len(t) > 1:
+                    idx += 1
+                else:
+                    break
+        elif lower == "nohup":
+            if idx < n and argv[idx] == "--":
+                idx += 1
+        elif lower == "stdbuf":
+            while idx < n:
+                t = argv[idx]
+                if t == "--":
+                    idx += 1
+                    break
+                if t in {"-i", "-o", "-e", "--input", "--output", "--error"}:
+                    idx += 2
+                elif t.startswith("-") and len(t) > 1:
+                    idx += 1
+                else:
+                    break
+        elif lower == "ionice":
+            while idx < n:
+                t = argv[idx]
+                if t == "--":
+                    idx += 1
+                    break
+                if t.startswith("--"):
+                    idx += 2 if t in {"--class", "--classdata", "--pid", "--pgid", "--uid"} else 1
+                elif t.startswith("-") and len(t) > 1:
+                    cluster = t[1:]
+                    takes_next = False
+                    for pos, ch in enumerate(cluster):
+                        if ch in "cnpPu":
+                            takes_next = pos == len(cluster) - 1
+                            break
+                    idx += 2 if takes_next else 1
+                else:
+                    break
+    return os.path.basename(argv[0])
+
+
+def _is_path_reference_flag(flag_name: str, value: str) -> bool:
+    """True iff a secret-named flag points to a clean absolute path rather than a literal secret."""
+    lower_name = flag_name.lower()
+    if not (lower_name in _PATH_REF_EXACT_FLAGS or lower_name.endswith(_PATH_REF_FLAG_SUFFIXES)):
+        return False
+    if not value or "=" in value or any(ch.isspace() for ch in value):
+        return False
+    try:
+        validated = _validate_abs_path(value, option_path=flag_name)
+    except UnsafePathError:
+        return False
+    if _carried_string_contains_secret(validated):
+        return False
+    segs = validated[1:].split("/")
+    return not (len(segs) == 1 and _is_high_entropy_key_assignment("key", segs[0]))
+
+
 def _argv_contains_secret(argv: list[str]) -> bool:
-    """Scan command argv for inline secret values, headers, or `--<secret-key>` flag pairs."""
+    """Scan command argv for inline secret values, headers, short-flag creds, or secret flag pairs."""
+    exe_base = _unwrap_argv_executable_base(argv)
+    is_pw_client = _is_password_short_flag_client(exe_base)
+    pw_arg_flags = _PW_CLIENT_ARG_SHORT_FLAGS.get(exe_base.lower(), frozenset())
+
     for idx, tok in enumerate(argv):
-        if _looks_like_secret_value(tok) or _regex_file_assign_contains_secret(tok):
+        if _looks_like_secret_value(tok):
             return True
+        if tok.startswith("--") and "=" in tok and len(tok) > 3:
+            flag_name, flag_val = tok[2:].split("=", 1)
+            if _is_path_reference_flag(flag_name, flag_val):
+                continue
+        elif tok.startswith("-") and not tok.startswith("--") and "=" in tok and len(tok) > 2:
+            flag_name, flag_val = tok[1:].split("=", 1)
+            if _is_path_reference_flag(flag_name, flag_val):
+                continue
+        if _regex_file_assign_contains_secret(tok):
+            return True
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) >= 2:
+            cluster = tok[1:]
+            if cluster == "u" or (cluster.isalpha() and cluster.endswith("u")):
+                if idx + 1 < len(argv):
+                    next_tok = argv[idx + 1].strip()
+                    if next_tok and not next_tok.startswith("-") and _is_user_pass_value(next_tok):
+                        return True
+                continue
+            if "=" in cluster:
+                c_head, _, c_val = cluster.partition("=")
+                if (
+                    (c_head == "u" or (c_head.isalpha() and c_head.endswith("u")))
+                    and _is_user_pass_value(c_val.strip())
+                ):
+                    return True
+            else:
+                u_pos = 0
+                while u_pos < len(cluster) and cluster[u_pos] in _CURL_BOOL_SHORT_FLAGS:
+                    u_pos += 1
+                if (
+                    u_pos < len(cluster)
+                    and cluster[u_pos] == "u"
+                    and u_pos + 1 < len(cluster)
+                    and _is_user_pass_value(cluster[u_pos + 1 :].removeprefix("=").strip())
+                ):
+                    return True
+        if is_pw_client and tok.startswith("-") and not tok.startswith("--") and len(tok) >= 2:
+            cluster = tok[1:]
+            pos = 0
+            while (
+                pos < len(cluster)
+                and cluster[pos].isalpha()
+                and cluster[pos] not in ("p", "a")
+                and cluster[pos] not in pw_arg_flags
+            ):
+                pos += 1
+            if pos < len(cluster) and cluster[pos] in ("p", "a"):
+                rest = cluster[pos + 1 :]
+                if not rest:
+                    if idx + 1 < len(argv):
+                        next_tok = argv[idx + 1].strip()
+                        if next_tok and not next_tok.startswith("-"):
+                            return True
+                    continue
+                if rest.removeprefix("=").strip():
+                    return True
+                continue
         if tok.startswith("--") and len(tok) > 2:
             body = tok[2:]
         elif tok.startswith("-") and len(tok) > 2:
@@ -1096,16 +1409,25 @@ def _argv_contains_secret(argv: list[str]) -> bool:
             flag_name, flag_val = body.split("=", 1)
             val_clean = flag_val.strip()
             if val_clean and val_clean.lower() not in _NON_SECRET_UNQUOTED_LITERALS:
+                if flag_name.lower() in {"user", "proxy-user", "u"} and _is_user_pass_value(val_clean):
+                    return True
+                if _is_path_reference_flag(flag_name, flag_val):
+                    continue
                 if _looks_like_secret_key(flag_name) or _is_high_entropy_key_assignment(flag_name, val_clean):
                     return True
         else:
             if idx + 1 < len(argv):
-                next_tok = argv[idx + 1].strip()
+                raw_next_tok = argv[idx + 1]
+                next_tok = raw_next_tok.strip()
                 if (
                     next_tok
                     and not next_tok.startswith("-")
                     and next_tok.lower() not in _NON_SECRET_UNQUOTED_LITERALS
                 ):
+                    if body.lower() in {"user", "proxy-user", "u"} and _is_user_pass_value(next_tok):
+                        return True
+                    if _is_path_reference_flag(body, raw_next_tok):
+                        continue
                     if _looks_like_secret_key(body) or _is_high_entropy_key_assignment(body, next_tok):
                         return True
     return False
@@ -1680,6 +2002,12 @@ class _ImporterState:
         for raw_name in sorted(entries.keys()):
             entry_path = f"{prefix}.{raw_name}"
             entry = entries[raw_name]
+            if isinstance(raw_name, str) and _carried_string_contains_secret(raw_name):
+                self._handle_secret_hit(
+                    entry_path,
+                    "secret-shaped launchd service name excluded (value omitted per L6)",
+                )
+                continue
             if _is_impure_nix_value(entry):
                 self.add_not_carried(
                     entry_path,
@@ -1693,6 +2021,12 @@ class _ImporterState:
                     code="invalid_field_type",
                 )
             svc_name = _sanitize_identifier(raw_name, option_path=entry_path)
+            if _carried_string_contains_secret(svc_name):
+                self._handle_secret_hit(
+                    entry_path,
+                    "secret-shaped launchd service name excluded (value omitted per L6)",
+                )
+                continue
 
             enabled = True
             if "enable" in entry:
@@ -2062,6 +2396,12 @@ class _ImporterState:
         for raw_name in sorted(entries.keys()):
             entry_path = f"{prefix}.{raw_name}"
             entry = entries[raw_name]
+            if isinstance(raw_name, str) and _carried_string_contains_secret(raw_name):
+                self._handle_secret_hit(
+                    entry_path,
+                    "secret-shaped systemd service name excluded (value omitted per L6)",
+                )
+                continue
             if _is_impure_nix_value(entry):
                 self.add_not_carried(
                     entry_path,
@@ -2075,6 +2415,12 @@ class _ImporterState:
                     code="invalid_field_type",
                 )
             svc_name = _sanitize_identifier(raw_name, option_path=entry_path)
+            if _carried_string_contains_secret(svc_name):
+                self._handle_secret_hit(
+                    entry_path,
+                    "secret-shaped systemd service name excluded (value omitted per L6)",
+                )
+                continue
 
             enabled = True
             if "enable" in entry:
@@ -2273,6 +2619,12 @@ class _ImporterState:
             unit_name = raw_name if raw_name.endswith(".service") else f"{raw_name}.service"
             if not _SYSTEMD_UNIT_RE.match(unit_name):
                 unit_name = f"{svc_name}.service"
+            if _carried_string_contains_secret(unit_name):
+                self._handle_secret_hit(
+                    entry_path,
+                    "secret-shaped systemd unit name excluded (value omitted per L6)",
+                )
+                continue
 
             notes_parts: list[str] = [f"systemd_scope={'user' if is_user_service else 'system'}"]
             if restart is not None:
@@ -2546,6 +2898,19 @@ class _ImporterState:
                         "privileged /etc escalation or trust path refused by importer floor",
                     )
                     continue
+
+            staged_rel_check = f"files/home/{dest_rel}" if is_home_file else f"files/etc/{dest_rel}"
+            dest_check_values = (
+                (validated_key_rel, dest_rel, staged_rel_check)
+                if is_home_file
+                else (validated_key_rel, dest_rel, staged_rel_check, f"/etc/{dest_rel}")
+            )
+            if any(_carried_string_contains_secret(val) for val in dest_check_values):
+                self._handle_secret_hit(
+                    entry_path,
+                    "secret-shaped file destination path excluded (value omitted per L6)",
+                )
+                continue
 
             enabled = True
             if "enable" in entry:
@@ -3150,8 +3515,24 @@ class _ImporterState:
 
         has_launchd_agents = any(kind == "launchd_agent" for kind in self.service_kind.values())
         has_home_files = any(k.startswith("files/home/") for k in self.staged_files)
+        has_darwin_host_etc_files = (
+            self.opts.platform == "darwin"
+            and self.opts.scope == "host"
+            and any(k.startswith("files/etc/") for k in self.staged_files)
+        )
+        has_linux_systemd_user_services = (
+            self.opts.platform == "linux"
+            and any(meta.get("scope") == "user" for meta in self.systemd_metadata.values())
+        )
         disclosure = (
-            SINGLE_WRITER_DISCLOSURE_TEXT if (has_launchd_agents or has_home_files) else None
+            SINGLE_WRITER_DISCLOSURE_TEXT
+            if (
+                has_launchd_agents
+                or has_home_files
+                or has_darwin_host_etc_files
+                or has_linux_systemd_user_services
+            )
+            else None
         )
 
         partial = NixImportResult(
@@ -3568,13 +3949,51 @@ def _remove_verified_file(path: Path) -> None:
         path.unlink()
 
 
-def _write_regular_file(path: Path, content: str) -> None:
+def _sha256_regular_file(path: Path) -> str:
+    """Compute SHA-256 hex digest of a regular non-symlink file via O_NOFOLLOW."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        try:
+            if stat.S_ISLNK(os.lstat(str(path)).st_mode):
+                raise UnsafePathError(
+                    f"refusing to hash symlinked output path: {path.name}",
+                    code="symlink_refused",
+                ) from exc
+        except OSError:
+            pass
+        raise UnsafePathError(
+            f"cannot open managed output file for integrity check: {path.name}",
+            code="unsafe_path",
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise UnsafePathError(
+                f"managed output path is not a regular file: {path.name}",
+                code="unsafe_path",
+            )
+        digest = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    finally:
+        os.close(fd)
+    return digest.hexdigest()
+
+
+def _write_regular_file(path: Path, content: str) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
     _verify_regular_output_path(path)
-    path.write_text(content, encoding="utf-8")
+    raw = content.encode("utf-8")
+    path.write_bytes(raw)
+    return hashlib.sha256(raw).hexdigest()
 
 
-def _read_ownership_marker(marker_path: Path, resolved_root: Path) -> set[str]:
+def _read_ownership_marker(marker_path: Path, resolved_root: Path) -> tuple[set[str], dict[str, str]]:
     """Read and strictly validate `.tendcf-nix-import.json` ownership marker (O_NOFOLLOW)."""
     if marker_path.is_symlink():
         raise UnsafePathError(
@@ -3612,7 +4031,35 @@ def _read_ownership_marker(marker_path: Path, resolved_root: Path) -> set[str]:
             ) from exc
         _verify_regular_output_path(dest)
         managed.add(validated)
-    return managed
+
+    managed_hashes: dict[str, str] = {}
+    if "managed_file_hashes" in data:
+        raw_hashes = data["managed_file_hashes"]
+        if not isinstance(raw_hashes, dict):
+            raise NixImportError(
+                f"{OUTPUT_OWNERSHIP_MARKER} managed_file_hashes must be a mapping of path to SHA-256 hex digest",
+                code="invalid_ownership_marker",
+            )
+        for rel, digest in raw_hashes.items():
+            if not isinstance(rel, str) or not isinstance(digest, str) or not _SHA256_HEX_RE.match(digest):
+                raise NixImportError(
+                    f"invalid entry in {OUTPUT_OWNERSHIP_MARKER} managed_file_hashes",
+                    code="invalid_ownership_marker",
+                )
+            validated = _validate_rel_path(rel, option_path=f"{OUTPUT_OWNERSHIP_MARKER}.managed_file_hashes")
+            if validated == OUTPUT_OWNERSHIP_MARKER:
+                raise NixImportError(
+                    f"{OUTPUT_OWNERSHIP_MARKER} may not list itself in managed_file_hashes",
+                    code="invalid_ownership_marker",
+                )
+            managed_hashes[validated] = digest
+        if set(managed_hashes.keys()) != managed:
+            raise NixImportError(
+                f"{OUTPUT_OWNERSHIP_MARKER} managed_file_hashes keys must match managed_files exactly",
+                code="invalid_ownership_marker",
+            )
+
+    return managed, managed_hashes
 
 
 def _prune_empty_staged_parents(removed_file: Path, resolved_root: Path) -> None:
@@ -3646,10 +4093,11 @@ def write_import_output(
 ) -> dict[str, Path]:
     """Write Site Model documents, `not-carried.json`, staged files, and optional `site.nix`.
 
-    Requires `output_dir` to be nonexistent, empty, or already owned by this
-    importer via `.tendcf-nix-import.json`. Only reconciles paths recorded in
-    that ownership marker so hand-authored site documents and user `files/`
-    entries are never overwritten or deleted.
+    Requires `output_dir` to be nonexistent, empty, containing only a lone
+    regular `.DS_Store`, or already owned by this importer via
+    `.tendcf-nix-import.json`. Only reconciles unmodified paths recorded in that
+    ownership marker (verified by SHA-256) so hand-authored or hand-edited files
+    are never overwritten or deleted.
     """
     if output_format not in {"yaml", "json"}:
         raise NixImportError(f"unsupported output format {output_format!r}", code="invalid_option")
@@ -3662,8 +4110,14 @@ def write_import_output(
     existed_before = out_root.exists()
     existing_entries = list(out_root.iterdir()) if existed_before else []
     marker_path = out_root / OUTPUT_OWNERSHIP_MARKER
+    only_regular_ds_store = (
+        len(existing_entries) == 1
+        and existing_entries[0].name == ".DS_Store"
+        and not existing_entries[0].is_symlink()
+        and existing_entries[0].is_file()
+    )
 
-    if existing_entries:
+    if existing_entries and not only_regular_ds_store:
         if marker_path.is_symlink():
             raise UnsafePathError(
                 f"refusing to touch symlinked ownership marker: {OUTPUT_OWNERSHIP_MARKER}",
@@ -3680,9 +4134,10 @@ def write_import_output(
     resolved_root = out_root.resolve(strict=True)
     resolved_marker = resolved_root / OUTPUT_OWNERSHIP_MARKER
 
-    previous_managed: set[str] = (
-        _read_ownership_marker(resolved_marker, resolved_root) if existing_entries else set()
-    )
+    if existing_entries and not only_regular_ds_store:
+        previous_managed, previous_hashes = _read_ownership_marker(resolved_marker, resolved_root)
+    else:
+        previous_managed, previous_hashes = set(), {}
 
     ext = "yml" if output_format == "yaml" else "json"
 
@@ -3725,7 +4180,8 @@ def write_import_output(
 
     # Fail-closed preflight before any write or removal:
     # 1. Verify every planned write target is symlink-free, stays inside resolved_root,
-    #    and does not clobber a pre-existing unmanaged file.
+    #    does not clobber a pre-existing unmanaged file, and (when previously managed with
+    #    a recorded SHA-256) has not been hand-edited.
     resolved_targets: list[tuple[str, str, Path, str]] = []
     for key, rel_path, content in planned_writes:
         _assert_no_symlink_components(resolved_root, rel_path)
@@ -3738,20 +4194,35 @@ def write_import_output(
                 code="unsafe_path",
             ) from exc
         _verify_regular_output_path(dest)
-        if dest.exists() and rel_path not in previous_managed:
-            raise NixImportError(
-                f"refusing to overwrite unmanaged existing file in output directory: {rel_path}",
-                code="unmanaged_output_dir",
-            )
+        if dest.exists():
+            if rel_path not in previous_managed:
+                raise NixImportError(
+                    f"refusing to overwrite unmanaged existing file in output directory: {rel_path}",
+                    code="unmanaged_output_dir",
+                )
+            expected_hash = previous_hashes.get(rel_path)
+            if expected_hash is not None and _sha256_regular_file(dest) != expected_hash:
+                raise NixImportError(
+                    f"refusing to overwrite hand-edited managed file: {rel_path}",
+                    code="managed_file_modified",
+                )
         resolved_targets.append((key, rel_path, dest, content))
 
-    # 2. Verify every stale marker-listed file scheduled for removal is symlink-free.
+    # 2. Verify every stale marker-listed file scheduled for removal is symlink-free
+    #    and (when a SHA-256 was recorded) has not been hand-edited.
     stale_relpaths = sorted(previous_managed - new_managed)
     stale_paths: list[Path] = []
     for rel_path in stale_relpaths:
         _assert_no_symlink_components(resolved_root, rel_path)
         dest = (resolved_root / rel_path).resolve(strict=False)
         _verify_regular_output_path(dest)
+        if dest.exists():
+            expected_hash = previous_hashes.get(rel_path)
+            if expected_hash is not None and _sha256_regular_file(dest) != expected_hash:
+                raise NixImportError(
+                    f"refusing to remove hand-edited managed file: {rel_path}",
+                    code="managed_file_modified",
+                )
         stale_paths.append(dest)
 
     # Reconcile strictly the stale paths previously owned by this importer.
@@ -3760,14 +4231,16 @@ def write_import_output(
         _prune_empty_staged_parents(stale_path, resolved_root)
 
     written: dict[str, Path] = {}
+    new_hashes: dict[str, str] = {}
     for key, rel_path, dest, content in resolved_targets:
         _assert_no_symlink_components(resolved_root, rel_path)
-        _write_regular_file(dest, content)
+        new_hashes[rel_path] = _write_regular_file(dest, content)
         written[key] = dest
 
     marker_doc = {
         "importer_version": IMPORTER_VERSION,
         "managed_files": sorted(new_managed),
+        "managed_file_hashes": dict(sorted(new_hashes.items())),
     }
     _write_regular_file(
         resolved_marker,
