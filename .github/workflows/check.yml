@@ -234,3 +234,23 @@ jobs:
           [ -n "$tag" ] && tools/overlay.py check core --repo /tmp/core --against "$tag"
           tools/overlay.py retired core --repo /tmp/core --against origin/master --strict
 
+  # Advisory Lean 4 artifact oracle. Python stays the JSON Schema validator.
+  # A spike branch is never merged; this job does not gate the required `check` status.
+  formal-oracle:
+    runs-on: ubuntu-latest
+    if: github.event_name != 'schedule'
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install pinned Lean
+        run: |
+          curl -sSf https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$(cat formal/lean-toolchain)"
+
+      - name: Lean 4 artifact oracle
+        run: |
+          python3 -m pip install --disable-pip-version-check pyyaml
+          bash formal/run_oracle.sh
+

@@ -25,6 +25,7 @@ path = [
   "deploy/**",
   "docs/**",
   "examples/**",
+  "formal/**",
   "overlay/*",
   "plugins/**",
   "policy/**",

@@ -1,0 +1,142 @@
+{
+  "host": "vps-1",
+  "platform": "macos",
+  "diagnostics": [
+    "tendcf: note: /tmp/tendcf-site-hosts/services.yml:77: service 'litellm-proxy': host 'vps-1' is a backup/peer of role 'llm-gateway'; not rendered (only `main` receives a role-bound service in this version)",
+    "tendcf: note: /tmp/tendcf-site-hosts/services.yml:77: service 'litellm-proxy' requires 'service:caddy', which nothing on host 'vps-1' provides; same-kind tokens present: ['service:litellm', 'service:litellm-proxy']",
+    "tendcf: note: 1 `requires` of kind 'secret' on host 'vps-1' not checked: those tokens are provided by site registries the compiler is not wired to yet"
+  ],
+  "roles": {
+    "deploy": {
+      "description": "May originate a signed release deployment. Held by a host, not by a machine called 'the control node' (R2).",
+      "main": "mac",
+      "backups": [
+        "vps-1"
+      ],
+      "trust_tier_required": "operator",
+      "provides": [
+        "class:deploy_authority"
+      ]
+    },
+    "llm-gateway": {
+      "description": "Runs the LLM proxy the rest of the site talks to",
+      "main": "mac",
+      "backups": [
+        "vps-1"
+      ],
+      "trust_tier_required": "managed",
+      "provides": [
+        "service:litellm"
+      ],
+      "requires": [
+        "network:tailnet"
+      ]
+    },
+    "observability-main": {
+      "description": "Authoritative metrics/log sink",
+      "main": "mac",
+      "backups": [
+        "vps-1"
+      ],
+      "peers": [
+        "hd8",
+        "p7a"
+      ],
+      "trust_tier_required": "managed"
+    }
+  },
+  "services": [
+    {
+      "name": "caddy",
+      "description": "Site reverse proxy and HTTPS terminator",
+      "domain": "macos-launchd-services",
+      "bundle": "edge-http",
+      "platform": "macos",
+      "hosts": [
+        "mac"
+      ],
+      "runs_as": "djbclark",
+      "command": [
+        "/opt/homebrew/bin/caddy",
+        "run",
+        "--config",
+        "/etc/caddy/Caddyfile"
+      ],
+      "managed_by": "cfengine",
+      "launchd": {
+        "label": "com.djbclark.caddy",
+        "run_at_load": true,
+        "keep_alive": true
+      },
+      "provides": [
+        "service:caddy",
+        "port:443",
+        "port:80"
+      ],
+      "requires": [
+        "path:/etc/caddy/Caddyfile",
+        "service:tailscaled"
+      ],
+      "platform_notes": "Port allocations are site-private authorities, existence-checked at compile time."
+    },
+    {
+      "name": "litellm-proxy",
+      "description": "LLM gateway behind Caddy",
+      "domain": "macos-launchd-services",
+      "bundle": "edge-http",
+      "platform": "macos",
+      "hosts": [
+        "vps-1"
+      ],
+      "role": "llm-gateway",
+      "runs_as": "djbclark",
+      "command": [
+        "/opt/homebrew/bin/litellm",
+        "--config",
+        "/etc/litellm/config.yaml"
+      ],
+      "env": {
+        "LITELLM_MASTER_KEY": "LITELLM_MASTER_KEY",
+        "OPENAI_API_KEY": "OPENAI_API_KEY"
+      },
+      "managed_by": "cfengine",
+      "launchd": {
+        "label": "com.djbclark.litellm"
+      },
+      "provides": [
+        "service:litellm",
+        "port:4000"
+      ],
+      "requires": [
+        "service:caddy",
+        "secret:LITELLM_MASTER_KEY"
+      ]
+    },
+    {
+      "name": "tailscaled",
+      "description": "Mesh VPN transport",
+      "domain": "macos-launchd-services",
+      "bundle": "fleet-vpn",
+      "platform": "macos",
+      "hosts": [
+        "mac"
+      ],
+      "runs_as": "root",
+      "command": [
+        "/usr/local/bin/tailscaled"
+      ],
+      "managed_by": "cfengine",
+      "launchd": {
+        "label": "com.tendcf.example.tailscaled"
+      },
+      "provides": [
+        "service:tailscaled",
+        "network:tailnet"
+      ]
+    }
+  ],
+  "rendered": [
+    "com.djbclark.litellm"
+  ],
+  "goal_schema_version": 11
+}
