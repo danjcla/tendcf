@@ -51,6 +51,29 @@
             "properties": { "name": { "type": "string" }, "path": { "type": "string" } },
             "additionalProperties": false
           }
+        },
+        "safeguard_policy": {
+          "description": "Present when delegated SafeguardPolicy enforcement is active (explicitly pinned in device-config.json, or active via automatic Schema v11 runtime defaults on non-busy reports when standing grants are allowed; omitted for unpinned devices on busy reports where the active goal schema is unverified); provides a persistent indicator whenever an owner has disabled any opt-outable safeguard category or customized limits (2026-12-18 ruling).",
+          "type": "object",
+          "required": [
+            "enforced",
+            "opt_out_active",
+            "disabled_categories",
+            "max_changed_entries",
+            "max_changed_domains",
+            "r9_disclosure_active",
+            "indicator"
+          ],
+          "properties": {
+            "enforced": { "type": "boolean" },
+            "opt_out_active": { "type": "boolean" },
+            "disabled_categories": { "type": "array", "items": { "type": "string" } },
+            "max_changed_entries": { "type": "integer", "minimum": 1 },
+            "max_changed_domains": { "type": "integer", "minimum": 1 },
+            "r9_disclosure_active": { "type": "boolean" },
+            "indicator": { "type": "string", "minLength": 1 }
+          },
+          "additionalProperties": false
         }
       },
       "if": { "properties": { "status": { "const": "ok" } }, "required": ["status"] },

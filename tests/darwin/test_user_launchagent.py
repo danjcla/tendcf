@@ -11,10 +11,12 @@ import contextlib
 import dataclasses
 import errno
 import hashlib
+import importlib.util
 import io
 import json
 import os
 import plistlib
+import pwd
 import shutil
 import stat
 import subprocess
@@ -92,6 +94,13 @@ STUB_TEMPLATE = textwrap.dedent(
 # Valid synthetic Ed25519 public keys (the base point and the point with y = 3); neither is small-order.
 KEY_A = "ed25519:" + "58" + "66" * 31
 KEY_B = "ed25519:" + "03" + "00" * 31
+PILOT_ALLOWLIST = {
+    "allowed_dest_prefixes": [".claude/skills/steps", ".config/ade-capsule"],
+    "allowed_domains": ["ade-user"],
+    "allowed_kinds": ["artifact-tree", "file", "link-writer", "symlink"],
+    "host_id": "host-synthetic",
+    "owner_user": pwd.getpwuid(os.geteuid()).pw_name,
+}
 DEVICE_CONFIG = {
     "schema_version": 1,
     "host_id": "host-synthetic",
@@ -103,6 +112,7 @@ DEVICE_CONFIG = {
     "disallow_standing_grants": True,
     "require_briefing_sha256": True,
     "require_complete_display": True,
+    "pilot_allowlist": PILOT_ALLOWLIST,
 }
 
 
@@ -1067,7 +1077,8 @@ class DeviceConfigParity(unittest.TestCase):
             ("upper_key", g(host_key="ed25519:" + "AB" * 32)),
             ("schema_12", g(max_schema_version=12)),
             ("schema_10", g(max_schema_version=10)),
-            ("schema_9_no_display", g(max_schema_version=9, require_complete_display=None)),
+            ("schema_9_no_display", g(max_schema_version=9, require_complete_display=None, pilot_allowlist=None)),
+            ("schema_9_with_pilot_allowlist", g(max_schema_version=9, require_complete_display=None)),
             ("schema_bool", g(max_schema_version=True)),
             ("bad_supervisor", g(expected_supervisor="sysv")),
             ("systemd_supervisor", g(expected_supervisor="systemd")),
@@ -4712,6 +4723,601 @@ class RemovalDestinationBeforeBootout(Base):
         os.chmod(la, 0o777)
         rc, out, err = run(self.fx.job_argv("render"))
         self.assertEqual((rc, out, refusal_code(err)), (1, "", "path_unsafe"))
+
+
+class PilotAllowlistIntegrationTests(Base):
+    """Verify user_launchagent.py parity with PR #213 pilot_allowlist in device-config.json (U2a E1/E9)."""
+
+    def test_constants_match_v11_contract_exactly(self) -> None:
+        v11_spec = importlib.util.spec_from_file_location("_ula_v11c_parity", REPO / "tools" / "v11_contract.py")
+        assert v11_spec is not None and v11_spec.loader is not None
+        v11c = importlib.util.module_from_spec(v11_spec)
+        sys.modules["_ula_v11c_parity"] = v11c
+        v11_spec.loader.exec_module(v11c)
+        self.assertEqual(ula.HOME_PRIVILEGED_RELPATHS_FOLDED, v11c.HOME_PRIVILEGED_RELPATHS_FOLDED)
+        self.assertEqual(ula.PILOT_CAPSULE_SURFACE_RELPATHS_FOLDED, v11c.PILOT_CAPSULE_SURFACE_RELPATHS_FOLDED)
+        self.assertEqual(ula.PILOT_KIND_UNIVERSE, frozenset(v11c.PILOT_KIND_UNIVERSE))
+        self.assertEqual(ula.PILOT_RESERVED_DOMAINS, v11c.PILOT_RESERVED_DOMAINS)
+        self.assertEqual(ula.PILOT_MAX_ALLOWLIST_BYTES, v11c.PILOT_MAX_ALLOWLIST_BYTES)
+        self.assertEqual(ula.PILOT_MAX_PREFIXES, v11c.PILOT_MAX_PREFIXES)
+        self.assertEqual(ula.PILOT_MAX_DOMAINS, v11c.PILOT_MAX_DOMAINS)
+        self.assertEqual(ula.UNICODE_14_SAFE_RANGES, v11c.UNICODE_14_SAFE_RANGES)
+        self.assertEqual(ula.FORBIDDEN_HOME_USER_NAMES_FOLDED, v11c.FORBIDDEN_HOME_USER_NAMES_FOLDED)
+        self.assertEqual(ula.PILOT_ALLOWLIST_REQUIRED_KEYS, frozenset(v11c.PILOT_ALLOWLIST_REQUIRED_KEYS))
+        self.assertEqual(ula.PILOT_ALLOWLIST_OPTIONAL_KEYS, frozenset(v11c.PILOT_ALLOWLIST_OPTIONAL_KEYS))
+        self.assertEqual(ula.PILOT_IDENTIFIER_RE.pattern, v11c.IDENTIFIER_RE.pattern)
+        self.assertEqual(ula.PILOT_UNIX_NAME_RE.pattern, v11c.UNIX_NAME_RE.pattern)
+        self.assertEqual(ula.HOST_ID_RE.pattern, v11c.PILOT_HOST_ID_RE.pattern)
+        self.assertEqual(ula.SAFEGUARD_TRUST_OR_POLICY, v11c.SAFEGUARD_TRUST_OR_POLICY)
+        self.assertEqual(ula.SAFEGUARD_DESTRUCTIVE, v11c.SAFEGUARD_DESTRUCTIVE)
+        self.assertEqual(ula.SAFEGUARD_PRIVILEGE_SURFACE, v11c.SAFEGUARD_PRIVILEGE_SURFACE)
+        self.assertEqual(ula.SAFEGUARD_MASS_BLAST_RADIUS, v11c.SAFEGUARD_MASS_BLAST_RADIUS)
+        self.assertEqual(ula.SAFEGUARD_NON_OPTOUTABLE_CATEGORIES, v11c.SAFEGUARD_NON_OPTOUTABLE_CATEGORIES)
+        self.assertEqual(ula.SAFEGUARD_OPTOUTABLE_CATEGORIES, v11c.SAFEGUARD_OPTOUTABLE_CATEGORIES)
+        self.assertEqual(ula.SAFEGUARD_R9_CATEGORIES, v11c.SAFEGUARD_R9_CATEGORIES)
+        self.assertEqual(ula.SAFEGUARD_DEFAULT_MAX_CHANGED_ENTRIES, v11c.SAFEGUARD_DEFAULT_MAX_CHANGED_ENTRIES)
+        self.assertEqual(ula.SAFEGUARD_DEFAULT_MAX_CHANGED_DOMAINS, v11c.SAFEGUARD_DEFAULT_MAX_CHANGED_DOMAINS)
+        self.assertEqual(ula.SAFEGUARD_MAX_CHANGED_ENTRIES_CAP, v11c.SAFEGUARD_MAX_CHANGED_ENTRIES_CAP)
+        self.assertEqual(ula.SAFEGUARD_MAX_CHANGED_DOMAINS_CAP, v11c.SAFEGUARD_MAX_CHANGED_DOMAINS_CAP)
+        self.assertEqual(ula.SAFEGUARD_MAX_POLICY_BYTES, v11c.SAFEGUARD_MAX_POLICY_BYTES)
+        self.assertEqual(ula.SAFEGUARD_POLICY_KEYS, v11c.SAFEGUARD_POLICY_KEYS)
+
+    def test_inspect_reports_pilot_allowlist_and_accepts_capsule_surface_and_optional_lists(self) -> None:
+        pa = {
+            **PILOT_ALLOWLIST,
+            "allowed_absent_prefixes": [".claude/skills/legacy-ade"],
+            "allowed_writer_patterns": [".claude/skills/paseo*"],
+        }
+        self.fx.write_device_config(pilot_allowlist=pa)
+        self.assertEqual(run(self.fx.job_argv("install"))[0], 0)
+        rc, out, _err = run(["inspect"])
+        self.assertEqual(rc, 0)
+        rep = json.loads(out)
+        self.assertTrue(rep["u2a_ready"])
+        self.assertTrue(rep["pilot_allowlist_present"])
+        self.assertEqual(len(rep["pilot_allowlist_sha256"]), 64)
+        self.assertEqual(rep["pilot_allowlist_owner_user"], PILOT_ALLOWLIST["owner_user"])
+
+    def test_empty_optional_lists_and_safe_unicode_match_validator_parity(self) -> None:
+        dv = import_real_validator()
+        self.assertIsNotNone(dv)
+        v11_spec = importlib.util.spec_from_file_location("_ula_v11c_sha_parity", REPO / "tools" / "v11_contract.py")
+        assert v11_spec is not None and v11_spec.loader is not None
+        v11c = importlib.util.module_from_spec(v11_spec)
+        sys.modules["_ula_v11c_sha_parity"] = v11c
+        v11_spec.loader.exec_module(v11c)
+        for pa in (
+            dict(PILOT_ALLOWLIST),
+            {**PILOT_ALLOWLIST, "allowed_absent_prefixes": [], "allowed_writer_patterns": []},
+            {
+                **PILOT_ALLOWLIST,
+                "allowed_absent_prefixes": [".claude/skills/legacy-ade"],
+                "allowed_writer_patterns": [".claude/skills/paseo*"],
+            },
+            {**PILOT_ALLOWLIST, "allowed_dest_prefixes": [".config/caf\u00e9"]},
+        ):
+            with self.subTest(pa=pa):
+                raw = canonical({**DEVICE_CONFIG, "pilot_allowlist": pa})
+                dv.DeviceConfig.from_bytes(raw)
+                ula.parse_device_config(raw)
+                expected_sha = hashlib.sha256(v11c.PilotAllowlist.from_doc(pa).canonical_bytes()).hexdigest()
+                self.fx.write_device_config(pilot_allowlist=pa)
+                self.assertEqual(run(self.fx.job_argv("install", "--replace"))[0], 0)
+                rc, out, _err = run(["inspect"])
+                self.assertEqual(rc, 0)
+                rep = json.loads(out)
+                self.assertEqual(rep["pilot_allowlist_sha256"], expected_sha)
+
+    def test_domain_length_64_accepted_and_65_refused_through_install_and_inspect(self) -> None:
+        dv = import_real_validator()
+        self.assertIsNotNone(dv)
+        pa64 = {**PILOT_ALLOWLIST, "allowed_domains": ["a" * 64]}
+        dv.DeviceConfig.from_bytes(canonical({**DEVICE_CONFIG, "pilot_allowlist": pa64}))
+        self.fx.write_device_config(pilot_allowlist=pa64)
+        self.assertEqual(run(self.fx.job_argv("install"))[0], 0)
+        rc, out, _err = run(["inspect"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(json.loads(out)["u2a_ready"])
+
+        pa65 = {**PILOT_ALLOWLIST, "allowed_domains": ["a" * 65]}
+        with self.assertRaises(dv.DeviceValidateError):
+            dv.DeviceConfig.from_bytes(canonical({**DEVICE_CONFIG, "pilot_allowlist": pa65}))
+        self.fx.write_device_config(pilot_allowlist=pa65)
+        rc_i, _out_i, err_i = run(self.fx.job_argv("install", "--replace"))
+        self.assertEqual((rc_i, refusal_code(err_i)), (1, "device_config_invalid"))
+        rc_insp, out_insp, _err_insp = run(["inspect"])
+        self.assertEqual(rc_insp, 1)
+        rep = json.loads(out_insp)
+        self.assertFalse(rep["u2a_ready"])
+        self.assertIn("device_config_invalid", [f["code"] for f in rep["findings"]])
+
+    def test_inspect_includes_pilot_allowlist_owner_user_when_plist_missing_or_invalid(self) -> None:
+        rc, out, _err = run(["inspect"])
+        self.assertEqual(rc, 1)
+        rep = json.loads(out)
+        self.assertIn("pilot_allowlist_owner_user", rep)
+        self.assertIsNone(rep["pilot_allowlist_owner_user"])
+        self.assertFalse(rep["pilot_allowlist_present"])
+        self.assertIsNone(rep["pilot_allowlist_sha256"])
+
+        os.makedirs(self.fx.home + "/Library/LaunchAgents", mode=0o700, exist_ok=True)
+        self.fx.write(self.fx.plist_path(), "not-a-plist", 0o600)
+        rc2, out2, _err2 = run(["inspect"])
+        self.assertEqual(rc2, 1)
+        rep2 = json.loads(out2)
+        self.assertIn("pilot_allowlist_owner_user", rep2)
+        self.assertIsNone(rep2["pilot_allowlist_owner_user"])
+        self.assertFalse(rep2["pilot_allowlist_present"])
+        self.assertIsNone(rep2["pilot_allowlist_sha256"])
+
+    def test_missing_pilot_allowlist_blocks_install_and_u2a_ready(self) -> None:
+        doc = {k: v for k, v in DEVICE_CONFIG.items() if k != "pilot_allowlist"}
+        self.fx.write_bytes(self.fx.state + "/device-config.json", canonical(doc), 0o600)
+        rc, _out, err = run(self.fx.job_argv("install"))
+        self.assertEqual((rc, refusal_code(err)), (1, "pin_pilot_allowlist_missing"))
+
+    def test_mismatched_pilot_allowlist_owner_user_blocks_install(self) -> None:
+        other = "otheruser" if PILOT_ALLOWLIST["owner_user"] != "otheruser" else "altuser"
+        self.fx.write_device_config(pilot_allowlist={**PILOT_ALLOWLIST, "owner_user": other})
+        rc, _out, err = run(self.fx.job_argv("install"))
+        self.assertEqual((rc, refusal_code(err)), (1, "pilot_allowlist_owner_mismatch"))
+
+    def test_invalid_or_e9_forbidden_pilot_allowlist_rejected(self) -> None:
+        dv = import_real_validator()
+        self.assertIsNotNone(dv)
+        bad_cases = (
+            {**PILOT_ALLOWLIST, "host_id": "other-host"},
+            {**PILOT_ALLOWLIST, "owner_user": "root"},
+            {**PILOT_ALLOWLIST, "allowed_domains": ["device-trust"]},
+            {**PILOT_ALLOWLIST, "allowed_kinds": ["service"]},
+            {**PILOT_ALLOWLIST, "allowed_dest_prefixes": [".aws"]},
+            {**PILOT_ALLOWLIST, "allowed_dest_prefixes": [".claude"]},
+            {**PILOT_ALLOWLIST, "allowed_dest_prefixes": [".config/ade-capsule", ".config/ade-capsule/sub"]},
+            {**PILOT_ALLOWLIST, "allowed_dest_prefixes": [".config/z", ".config/a"]},
+            {**PILOT_ALLOWLIST, "allowed_dest_prefixes": [".config/ade\u202ecapsule"]},
+            {**PILOT_ALLOWLIST, "allowed_dest_prefixes": [".config/ade\u200bcapsule"]},
+        )
+        for bad_pa in bad_cases:
+            with self.subTest(bad_pa=bad_pa):
+                raw = canonical({**DEVICE_CONFIG, "pilot_allowlist": bad_pa})
+                with self.assertRaises(dv.DeviceValidateError):
+                    dv.DeviceConfig.from_bytes(raw)
+                with self.assertRaises(ula.LaunchAgentError) as cm:
+                    ula.parse_device_config(raw)
+                self.assertEqual(cm.exception.code, "device_config_invalid")
+
+
+DEFAULT_SAFEGUARD_POLICY = {
+    "disabled_categories": [],
+    "max_changed_domains": ula.SAFEGUARD_DEFAULT_MAX_CHANGED_DOMAINS,
+    "max_changed_entries": ula.SAFEGUARD_DEFAULT_MAX_CHANGED_ENTRIES,
+    "r9_disclosure_acknowledged": False,
+}
+
+
+class SafeguardPolicyIntegrationTests(Base):
+    """Verify Design A delegated AI SafeguardPolicy parity and consent-mode checks (2026-12-18 rulings)."""
+
+    def _write_delegated_config(self, sp: object, *, include_disallow_flag: bool = False) -> None:
+        doc = {k: v for k, v in DEVICE_CONFIG.items() if k != "disallow_standing_grants"}
+        if include_disallow_flag:
+            doc["disallow_standing_grants"] = False
+        doc["safeguard_policy"] = sp
+        self.fx.write_bytes(self.fx.state + "/device-config.json", canonical(doc), 0o600)
+
+    def test_delegated_default_safeguard_policy_is_u2a_ready_and_runs(self) -> None:
+        self._write_delegated_config(dict(DEFAULT_SAFEGUARD_POLICY))
+        rc_r, out_r, _err_r = run(self.fx.job_argv("render"))
+        self.assertEqual(rc_r, 0)
+        self.assertIn("<plist", out_r)
+        rc_i, _out_i, _err_i = run(self.fx.job_argv("install"))
+        self.assertEqual(rc_i, 0)
+        rc_s, out_s, _err_s = run(["inspect"])
+        self.assertEqual(rc_s, 0)
+        rep = json.loads(out_s)
+        self.assertTrue(rep["u2a_ready"])
+        self.assertEqual(rep["consent_mode"], "delegated_safeguards")
+        self.assertFalse(rep["pins"]["disallow_standing_grants"])
+        self.assertTrue(rep["safeguard_policy_present"])
+        self.assertEqual(len(rep["safeguard_policy_sha256"]), 64)
+        self.assertFalse(rep["safeguard_policy_opt_out_active"])
+        self.assertEqual(rep["safeguard_policy_disabled_categories"], [])
+        self.assertFalse(rep["safeguard_policy_r9_disclosure_active"])
+        with open(self.fx.record_dir + "/" + ula.RECORD_FILE, encoding="utf-8") as fh:
+            records = [json.loads(line) for line in fh]
+        inst = records[-1]
+        self.assertEqual(inst["event"], "installed")
+        self.assertEqual(inst["consent_mode"], "delegated_safeguards")
+        self.assertTrue(inst["safeguard_policy_present"])
+        self.assertEqual(inst["safeguard_policy_sha256"], rep["safeguard_policy_sha256"])
+        self.assertFalse(inst["safeguard_policy_opt_out_active"])
+        self.assertEqual(inst["safeguard_policy_disabled_categories"], [])
+        self.assertFalse(inst["safeguard_policy_r9_disclosure_active"])
+        self.assertEqual(inst["consent_policy_observation"], "post_install_audit")
+        self.fx.commit_generation()
+        rc_run, _out_run, _err_run = run(self.fx.job_argv("run-once"))
+        self.assertEqual(rc_run, 0)
+        with open(self.fx.record_dir + "/" + ula.RECORD_FILE, encoding="utf-8") as fh:
+            run_records = [json.loads(line) for line in fh]
+        applied = run_records[-1]
+        self.assertEqual(applied["event"], "apply_user")
+        self.assertTrue(applied["pins_verified"])
+        self.assertEqual(applied["consent_mode"], "delegated_safeguards")
+        self.assertTrue(applied["safeguard_policy_present"])
+        self.assertEqual(applied["safeguard_policy_sha256"], rep["safeguard_policy_sha256"])
+        self.assertFalse(applied["safeguard_policy_opt_out_active"])
+        self.assertEqual(applied["safeguard_policy_disabled_categories"], [])
+        self.assertFalse(applied["safeguard_policy_r9_disclosure_active"])
+        self.assertEqual(applied["consent_policy_observation"], "preflight")
+
+    def test_delegated_opt_out_and_r9_disclosure_surfaced_in_inspect_and_record(self) -> None:
+        sp_mass = {
+            "disabled_categories": ["mass_blast_radius"],
+            "max_changed_domains": 64,
+            "max_changed_entries": 1000,
+            "r9_disclosure_acknowledged": False,
+        }
+        self._write_delegated_config(sp_mass, include_disallow_flag=True)
+        self.assertEqual(run(self.fx.job_argv("install"))[0], 0)
+        rc, out, _err = run(["inspect"])
+        self.assertEqual(rc, 0)
+        rep = json.loads(out)
+        self.assertTrue(rep["u2a_ready"])
+        self.assertEqual(rep["consent_mode"], "delegated_safeguards")
+        self.assertTrue(rep["safeguard_policy_present"])
+        self.assertTrue(rep["safeguard_policy_opt_out_active"])
+        self.assertEqual(rep["safeguard_policy_disabled_categories"], ["mass_blast_radius"])
+        self.assertFalse(rep["safeguard_policy_r9_disclosure_active"])
+
+        sp_r9 = {
+            "disabled_categories": ["destructive_delete_or_overwrite", "privilege_or_persistence_surface"],
+            "max_changed_domains": 1,
+            "max_changed_entries": 1,
+            "r9_disclosure_acknowledged": True,
+        }
+        self._write_delegated_config(sp_r9)
+        self.assertEqual(run(self.fx.job_argv("install", "--replace"))[0], 0)
+        rc2, out2, _err2 = run(["inspect"])
+        self.assertEqual(rc2, 0)
+        rep2 = json.loads(out2)
+        self.assertTrue(rep2["u2a_ready"])
+        self.assertTrue(rep2["safeguard_policy_opt_out_active"])
+        self.assertEqual(
+            rep2["safeguard_policy_disabled_categories"],
+            ["destructive_delete_or_overwrite", "privilege_or_persistence_surface"],
+        )
+        self.assertTrue(rep2["safeguard_policy_r9_disclosure_active"])
+        with open(self.fx.record_dir + "/" + ula.RECORD_FILE, encoding="utf-8") as fh:
+            records = [json.loads(line) for line in fh]
+        inst2 = records[-1]
+        self.assertEqual(inst2["event"], "installed")
+        self.assertEqual(inst2["consent_mode"], "delegated_safeguards")
+        self.assertTrue(inst2["safeguard_policy_present"])
+        self.assertEqual(inst2["safeguard_policy_sha256"], rep2["safeguard_policy_sha256"])
+        self.assertTrue(inst2["safeguard_policy_opt_out_active"])
+        self.assertEqual(
+            inst2["safeguard_policy_disabled_categories"],
+            ["destructive_delete_or_overwrite", "privilege_or_persistence_surface"],
+        )
+        self.assertTrue(inst2["safeguard_policy_r9_disclosure_active"])
+        self.assertEqual(inst2["consent_policy_observation"], "post_install_audit")
+
+    def test_run_once_records_preflight_policy_switch_preview_safeguard_eval_and_unknown_on_failure(self) -> None:
+        # Install in strict mode first; verify install record has strict_per_change and no safeguard_policy_sha256.
+        self.assertEqual(run(self.fx.job_argv("install", "--pending-release-dir", self.fx.pending))[0], 0)
+        with open(self.fx.record_dir + "/" + ula.RECORD_FILE, encoding="utf-8") as fh:
+            inst = [json.loads(line) for line in fh][-1]
+        self.assertEqual(inst["consent_mode"], "strict_per_change")
+        self.assertFalse(inst["safeguard_policy_present"])
+        self.assertIsNone(inst["safeguard_policy_sha256"])
+        self.assertFalse(inst["safeguard_policy_opt_out_active"])
+        self.assertEqual(inst["safeguard_policy_disabled_categories"], [])
+        self.assertFalse(inst["safeguard_policy_r9_disclosure_active"])
+        self.assertEqual(inst["consent_policy_observation"], "post_install_audit")
+
+        # Commit generation, then switch device-config.json to delegated mode with all 3 opt-outs + R9 ack.
+        self.fx.commit_generation()
+        sp_all = {
+            "disabled_categories": [
+                "destructive_delete_or_overwrite",
+                "mass_blast_radius",
+                "privilege_or_persistence_surface",
+            ],
+            "max_changed_domains": 64,
+            "max_changed_entries": 1000,
+            "r9_disclosure_acknowledged": True,
+        }
+        self._write_delegated_config(sp_all)
+        expected_sha = ula._sha256(ula._safeguard_policy_canonical_bytes(sp_all))
+        preview_with_eval = {
+            "status": "previewed",
+            "persisted": False,
+            "preview_only": True,
+            "nonce": None,
+            "briefing_sha256": "a" * 64,
+            "safeguard_evaluation": {
+                "triggered": True,
+                "categories": ["destructive_delete_or_overwrite"],
+                "findings": [{"category": "destructive_delete_or_overwrite", "summary": "removes managed file"}],
+            },
+        }
+        self.fx.config(
+            apply_user_stdout={"status": "applied", "generation": "g1"},
+            preview_stdout=preview_with_eval,
+        )
+        rc, _out, _err = run(self.fx.job_argv("run-once", "--pending-release-dir", self.fx.pending))
+        self.assertEqual(rc, 0)
+        with open(self.fx.record_dir + "/" + ula.RECORD_FILE, encoding="utf-8") as fh:
+            records = [json.loads(line) for line in fh]
+        apply_rec, prev_rec = records[-2], records[-1]
+        for rec in (apply_rec, prev_rec):
+            self.assertTrue(rec["pins_verified"])
+            self.assertEqual(rec["consent_mode"], "delegated_safeguards")
+            self.assertTrue(rec["safeguard_policy_present"])
+            self.assertEqual(rec["safeguard_policy_sha256"], expected_sha)
+            self.assertTrue(rec["safeguard_policy_opt_out_active"])
+            self.assertEqual(rec["safeguard_policy_disabled_categories"], sp_all["disabled_categories"])
+            self.assertTrue(rec["safeguard_policy_r9_disclosure_active"])
+            self.assertEqual(rec["consent_policy_observation"], "preflight")
+        self.assertEqual(apply_rec["event"], "apply_user")
+        self.assertEqual(prev_rec["event"], "preview_halt_needs_owner")
+        self.assertEqual(prev_rec["halt_status"], "needs-owner")
+        self.assertFalse(prev_rec["nonce_issued"])
+        self.assertTrue(prev_rec["state_unchanged_verified"])
+
+        # Corrupt device-config.json -> preflight fails -> unverified state stays unknown (`None`), never claimed.
+        self.fx.write_bytes(self.fx.state + "/device-config.json", b"{corrupt", 0o600)
+        rc_fail, _out_f, _err_f = run(self.fx.job_argv("run-once"))
+        self.assertEqual(rc_fail, 1)
+        with open(self.fx.record_dir + "/" + ula.RECORD_FILE, encoding="utf-8") as fh:
+            fail_rec = [json.loads(line) for line in fh][-1]
+        self.assertEqual(fail_rec["event"], "integrity_failure")
+        for key in (
+            "consent_mode",
+            "safeguard_policy_present",
+            "safeguard_policy_sha256",
+            "safeguard_policy_opt_out_active",
+            "safeguard_policy_disabled_categories",
+            "safeguard_policy_r9_disclosure_active",
+            "consent_policy_observation",
+        ):
+            self.assertIsNone(fail_rec[key], f"unverified state must leave {key}=None")
+
+    def test_strict_per_change_with_or_without_default_safeguard_policy_and_unpinned_refusal(self) -> None:
+        self.fx.write_device_config(safeguard_policy=dict(DEFAULT_SAFEGUARD_POLICY))
+        self.assertEqual(run(self.fx.job_argv("install"))[0], 0)
+        rc, out, _err = run(["inspect"])
+        self.assertEqual(rc, 0)
+        rep = json.loads(out)
+        self.assertTrue(rep["u2a_ready"])
+        self.assertEqual(rep["consent_mode"], "strict_per_change")
+        self.assertTrue(rep["safeguard_policy_present"])
+        self.assertFalse(rep["safeguard_policy_opt_out_active"])
+
+        # Dropping disallow_standing_grants WITHOUT pinning safeguard_policy still fails closed on both inspect and install.
+        self.fx.write_device_config(disallow_standing_grants=False)
+        rc2, out2, _err2 = run(["inspect"])
+        self.assertEqual(rc2, 1)
+        rep2 = json.loads(out2)
+        self.assertFalse(rep2["u2a_ready"])
+        self.assertIsNone(rep2["consent_mode"])
+        self.assertFalse(rep2["safeguard_policy_present"])
+        self.assertIn("pin_disallow_standing_grants_missing", [f["code"] for f in rep2["findings"]])
+        rc_i, _out_i, err_i = run(self.fx.job_argv("install", "--replace"))
+        self.assertEqual((rc_i, refusal_code(err_i)), (1, "pin_disallow_standing_grants_missing"))
+
+    def test_inspect_includes_safeguard_fields_when_plist_missing_or_invalid(self) -> None:
+        rc, out, _err = run(["inspect"])
+        self.assertEqual(rc, 1)
+        rep = json.loads(out)
+        self.assertIsNone(rep["consent_mode"])
+        self.assertFalse(rep["safeguard_policy_present"])
+        self.assertIsNone(rep["safeguard_policy_sha256"])
+        self.assertFalse(rep["safeguard_policy_opt_out_active"])
+        self.assertEqual(rep["safeguard_policy_disabled_categories"], [])
+        self.assertFalse(rep["safeguard_policy_r9_disclosure_active"])
+
+        os.makedirs(self.fx.home + "/Library/LaunchAgents", mode=0o700, exist_ok=True)
+        self.fx.write(self.fx.plist_path(), "not-a-plist", 0o600)
+        rc2, out2, _err2 = run(["inspect"])
+        self.assertEqual(rc2, 1)
+        rep2 = json.loads(out2)
+        self.assertIsNone(rep2["consent_mode"])
+        self.assertFalse(rep2["safeguard_policy_present"])
+        self.assertEqual(rep2["safeguard_policy_disabled_categories"], [])
+
+    def test_invalid_safeguard_policy_variants_rejected(self) -> None:
+        base_delegated = {k: v for k, v in DEVICE_CONFIG.items() if k != "disallow_standing_grants"}
+        bad_cases = [
+            ({**base_delegated, "safeguard_policy": None}, "invalid safeguard_policy key set"),
+            ({**base_delegated, "safeguard_policy": "default"}, "invalid safeguard_policy key set"),
+            ({**base_delegated, "safeguard_policy": {"disabled_categories": []}}, "invalid safeguard_policy key set"),
+            ({**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "extra": 1}}, "invalid safeguard_policy key set"),
+            ({**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "disabled_categories": "mass_blast_radius"}}, "malformed safeguard_policy.disabled_categories"),
+            ({**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "disabled_categories": [123]}}, "malformed safeguard_policy.disabled_categories"),
+            (
+                {
+                    **base_delegated,
+                    "safeguard_policy": {
+                        **DEFAULT_SAFEGUARD_POLICY,
+                        "disabled_categories": ["mass_blast_radius", "destructive_delete_or_overwrite"],
+                        "r9_disclosure_acknowledged": True,
+                    },
+                },
+                "unsorted or duplicate entries",
+            ),
+            (
+                {
+                    **base_delegated,
+                    "safeguard_policy": {
+                        **DEFAULT_SAFEGUARD_POLICY,
+                        "disabled_categories": ["mass_blast_radius", "mass_blast_radius"],
+                    },
+                },
+                "unsorted or duplicate entries",
+            ),
+            (
+                {
+                    **base_delegated,
+                    "safeguard_policy": {
+                        **DEFAULT_SAFEGUARD_POLICY,
+                        "disabled_categories": ["trust_or_policy_boundary"],
+                        "r9_disclosure_acknowledged": True,
+                    },
+                },
+                "non-opt-outable R1/R7",
+            ),
+            (
+                {
+                    **base_delegated,
+                    "safeguard_policy": {
+                        **DEFAULT_SAFEGUARD_POLICY,
+                        "disabled_categories": ["unknown_category"],
+                    },
+                },
+                "unknown safeguard_policy category",
+            ),
+            ({**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "max_changed_entries": True}}, "out-of-range safeguard_policy.max_changed_entries"),
+            ({**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "max_changed_entries": 0}}, "out-of-range safeguard_policy.max_changed_entries"),
+            ({**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "max_changed_entries": 1001}}, "out-of-range safeguard_policy.max_changed_entries"),
+            ({**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "max_changed_entries": 10.0}}, "out-of-range safeguard_policy.max_changed_entries"),
+            ({**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "max_changed_domains": False}}, "out-of-range safeguard_policy.max_changed_domains"),
+            ({**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "max_changed_domains": 0}}, "out-of-range safeguard_policy.max_changed_domains"),
+            ({**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "max_changed_domains": 65}}, "out-of-range safeguard_policy.max_changed_domains"),
+            ({**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "r9_disclosure_acknowledged": 0}}, "non-boolean safeguard_policy.r9_disclosure_acknowledged"),
+            ({**base_delegated, "safeguard_policy": {**DEFAULT_SAFEGUARD_POLICY, "r9_disclosure_acknowledged": True}}, "while no R9 safeguard category is disabled"),
+            (
+                {
+                    **base_delegated,
+                    "safeguard_policy": {
+                        **DEFAULT_SAFEGUARD_POLICY,
+                        "disabled_categories": ["mass_blast_radius"],
+                        "r9_disclosure_acknowledged": True,
+                    },
+                },
+                "while no R9 safeguard category is disabled",
+            ),
+            (
+                {
+                    **base_delegated,
+                    "safeguard_policy": {
+                        **DEFAULT_SAFEGUARD_POLICY,
+                        "disabled_categories": ["destructive_delete_or_overwrite"],
+                        "r9_disclosure_acknowledged": False,
+                    },
+                },
+                "without r9_disclosure_acknowledged=true",
+            ),
+            (
+                {
+                    **base_delegated,
+                    "safeguard_policy": {
+                        **DEFAULT_SAFEGUARD_POLICY,
+                        "disabled_categories": ["privilege_or_persistence_surface"],
+                        "r9_disclosure_acknowledged": False,
+                    },
+                },
+                "without r9_disclosure_acknowledged=true",
+            ),
+            (
+                {
+                    **base_delegated,
+                    "max_schema_version": 9,
+                    "require_complete_display": False,
+                    "pilot_allowlist": None,
+                    "safeguard_policy": dict(DEFAULT_SAFEGUARD_POLICY),
+                },
+                "pins safeguard_policy below schema 11",
+            ),
+            (
+                {
+                    **DEVICE_CONFIG,
+                    "disallow_standing_grants": True,
+                    "safeguard_policy": {
+                        **DEFAULT_SAFEGUARD_POLICY,
+                        "disabled_categories": ["mass_blast_radius"],
+                    },
+                },
+                "while disallow_standing_grants is true",
+            ),
+        ]
+        dv = import_real_validator()
+        self.assertIsNotNone(dv)
+        # Strip pilot_allowlist from the schema-9 test so we specifically exercise the schema-version safeguard check.
+        bad_cases[-2][0].pop("pilot_allowlist")
+        for bad_doc, expected_msg in bad_cases:
+            with self.subTest(bad_doc=bad_doc, expected_msg=expected_msg):
+                raw = canonical(bad_doc)
+                with self.assertRaises(dv.DeviceValidateError):
+                    dv.DeviceConfig.from_bytes(raw)
+                with self.assertRaises(ula.LaunchAgentError) as cm:
+                    ula.parse_device_config(raw)
+                self.assertEqual(cm.exception.code, "device_config_invalid")
+                self.assertIn(expected_msg, str(cm.exception))
+
+        # Duplicate JSON keys inside safeguard_policy are refused by both parsers.
+        base_raw = canonical({**base_delegated, "safeguard_policy": dict(DEFAULT_SAFEGUARD_POLICY)}).decode("utf-8")
+        dup_raw = base_raw.replace('"disabled_categories":[]', '"disabled_categories":[],"disabled_categories":[]', 1).encode("utf-8")
+        with self.assertRaises(dv.DeviceValidateError):
+            dv.DeviceConfig.from_bytes(dup_raw)
+        with self.assertRaises(ula.LaunchAgentError) as cm_dup:
+            ula.parse_device_config(dup_raw)
+        self.assertEqual(cm_dup.exception.code, "device_config_invalid")
+
+        # Invalid safeguard_policy on disk blocks install fail-closed.
+        bad_install_doc = {
+            **base_delegated,
+            "safeguard_policy": {
+                **DEFAULT_SAFEGUARD_POLICY,
+                "disabled_categories": ["trust_or_policy_boundary"],
+                "r9_disclosure_acknowledged": True,
+            },
+        }
+        self.fx.write_bytes(self.fx.state + "/device-config.json", canonical(bad_install_doc), 0o600)
+        rc_bad, _out_bad, err_bad = run(self.fx.job_argv("install"))
+        self.assertEqual((rc_bad, refusal_code(err_bad)), (1, "device_config_invalid"))
+
+    def test_real_validator_device_config_accepts_delegated_safeguard_configs_in_parity(self) -> None:
+        dv = import_real_validator()
+        self.assertIsNotNone(dv)
+        base_delegated = {k: v for k, v in DEVICE_CONFIG.items() if k != "disallow_standing_grants"}
+        valid_cases = (
+            {**base_delegated, "safeguard_policy": dict(DEFAULT_SAFEGUARD_POLICY)},
+            {**base_delegated, "disallow_standing_grants": False, "safeguard_policy": dict(DEFAULT_SAFEGUARD_POLICY)},
+            {
+                **base_delegated,
+                "safeguard_policy": {
+                    "disabled_categories": ["mass_blast_radius"],
+                    "max_changed_domains": 64,
+                    "max_changed_entries": 1000,
+                    "r9_disclosure_acknowledged": False,
+                },
+            },
+            {
+                **base_delegated,
+                "safeguard_policy": {
+                    "disabled_categories": ["destructive_delete_or_overwrite", "privilege_or_persistence_surface"],
+                    "max_changed_domains": 1,
+                    "max_changed_entries": 1,
+                    "r9_disclosure_acknowledged": True,
+                },
+            },
+            {**DEVICE_CONFIG, "safeguard_policy": dict(DEFAULT_SAFEGUARD_POLICY)},
+        )
+        for doc in valid_cases:
+            with self.subTest(doc=doc["safeguard_policy"], disallow=doc.get("disallow_standing_grants")):
+                raw = canonical(doc)
+                real_cfg = dv.DeviceConfig.from_bytes(raw)
+                parsed = ula.parse_device_config(raw)
+                self.assertIsNotNone(real_cfg.safeguard_policy)
+                self.assertEqual(
+                    ula._safeguard_policy_canonical_bytes(parsed["safeguard_policy"]),
+                    real_cfg.safeguard_policy.canonical_bytes(),
+                )
+                self.assertEqual(
+                    ula._sha256(ula._safeguard_policy_canonical_bytes(parsed["safeguard_policy"])),
+                    hashlib.sha256(real_cfg.safeguard_policy.canonical_bytes()).hexdigest(),
+                )
 
 
 if __name__ == "__main__":

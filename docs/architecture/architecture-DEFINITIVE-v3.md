@@ -1267,6 +1267,15 @@ agent evaluates.
 via the launchd adapter. Dry-run default. A Mac that already runs
 nix-darwin keeps that configuration verbatim (passthrough, D12); whether
 the primary workstation adopts nix-darwin is Step 7, gated on §14.1.
+*(Ruled 2026-12-19: `nix-darwin` is an optional first-class choice on macOS —
+plain Macs retain zero Nix runtime; Stage 10 targets Mode 1 single-writer
+ownership subject to a dual-frontier-reviewed amendment to standing `D3` at
+the Stage 10 design review, with Mode 2 kept passthrough-only, Homebrew
+casks pinned by default with per-cask authoring-time `floating` and a
+post-Stage-7 receipt ledger, and Option A + opportunistic zero-bump prep
+sequencing without preempting `U2` or Android Stage 6 regardless of schema
+version; full text in
+[`nix-darwin-target-plan.md`](nix-darwin-target-plan.md#operator-rulings-2026-12-19).)*
 Unit-writers lint is the safety rail on a live daily driver. Runtime:
 CFEngine + `tendcf-validate` (D45, below).
 
@@ -1356,14 +1365,16 @@ CFEngine + `tendcf-validate` (D45, below).
      variable refuses before the lock, with a byte-identical state, home and
      volume snapshot, and `doctor` reports `integrity`. **That is a
      hermetic-fixture result only.** It leaves `N1`/`N4` open: no installed
-     pilot profile yet enables all three device pins (`N1`, `E4`, `N2`) across
-     bootstrap, restart and scheduled invocation, and nothing has run against
-     the physical second APFS volume (`N4` drills). A missing,
-     unmounted or stale volume halts the affected actuation as `integrity`
-     and never falls back to a local anchor. The spike's
-     snapshot, offline and reboot properties are still a hypothesis; the
-     `N4` drills must pass before `U2`. An external peer witness is
-     deferred to Stage 9 (additive only).
+     pilot profile yet enables the three boolean pins (`N1`, `N2`, `N6`),
+     its consent-mode pin (`E4` `disallow_standing_grants: true` or Design A
+     `safeguard_policy`), and `pilot_allowlist` across bootstrap, restart
+     and scheduled invocation; partial pre-reboot `N4` drills have run on a
+     dedicated second APFS volume (`valid_n4_evidence: false`, drills 3–4
+     modeled), while real post-reboot verification, real unmount
+     disappearance, and real APFS snapshot exclusion remain pending before
+     `U2`. A missing, unmounted or stale volume halts the affected actuation
+     as `integrity` and never falls back to a local anchor. An external peer
+     witness is deferred to Stage 9 (additive only).
   2. **Ruling A = Branch A1, conditional, Schema `v11` kept (locked
      2026-12-11).** Owner approval on `bigmac` is a hardened one-shot Swift
      helper, `tendcf-owner-sign` (about 250–300 LOC, two frontier
@@ -1377,19 +1388,48 @@ CFEngine + `tendcf-validate` (D45, below).
        `touchIDAuthenticationAllowableReuseDuration = 0`,
        `localizedFallbackTitle = ""` and strict biometric-only policy: no
        passcode, Apple Watch or `userPresence` fallback;
-     - strict JCS parse, canonical byte-equality and `briefing_sha256`
-       verified over the actual briefing bytes (`N2`) before the prompt;
-       `standing-*` records refused (`E4`) by the helper **and** on the
-       device, in the device-pinned production entry point and validator
-       (a helper that merely declines to sign is not the control);
+     - strict JCS parse and canonical byte-equality before the prompt,
+       separated by record kind / grant state (no schema change):
+       - **per-change accepts (`accept`):** verify `briefing_sha256` over
+         the actual complete briefing bytes (`N2`, `tools/tendcf_validate.py:13634–13646`)
+         and bind host, release, and single-use `nonce`; applies to every
+         per-change pilot accept (including `ordinary` in strict mode,
+         `R1`/`R7` changes, and safeguard-halted escalations);
+       - **strict per-change pilot mode (`disallow_standing_grants: true`):**
+         `standing-*` records are refused (`E4`) by the helper **and** on
+         the device, in the device-pinned production entry point and
+         validator (a helper that merely declines to sign is not the
+         control);
+       - **Design A delegated governance ceremonies (item 9 below):** the
+         owner uses local Touch ID `tendcf-owner-sign` over a trusted
+         display to sign active `standing-enrollment` (`grant_state: "active"`,
+         distinct, revocable AI `covered-signer` key; binds canonical grant
+         payload, grant ID, grant `generation`, and `nonce`, with an active
+         committed baseline as a validator precondition — `schema/approval-record.schema.json:95–105,250–265`
+         forbids `baseline_sha256` at `:257` and `briefing_sha256` at `:260`),
+         revoked `standing-enrollment` (`grant_state: "revoked"`, binds
+         canonical revocation payload, grant ID, and grant `generation` —
+         `:260` forbids `briefing_sha256` and `:279–287` forbids `nonce`
+         and scope members), and `safeguard-policy-update` (binds host,
+         signer, algorithm, `nonce`, canonical `SafeguardPolicy`, and
+         R9-only `r9_disclosure_sha256` — excludes grant fields and
+         `briefing_sha256` per `tools/v11_contract.py:2331–2344` and
+         `tools/tendcf_validate.py:14549–14554`, and may run in fresh uncommitted
+         state without a grant or baseline). The owner helper never signs as the AI
+         `covered-signer` key;
      - **binding to the frozen transaction:** a digest over
        caller-supplied bytes is not enough. The helper checks the pinned
-       host and the pinned signer, shows the trusted, complete,
-       non-truncated change display (`N6`/`E10`), puts transaction-specific
-       context (host, release, nonce) in the prompt, and signs exactly the
-       frozen canonical bytes it displayed. The device independently
-       recomputes the binding for every pilot accept. The helper and its
-       launch path must stay outside proposer and agent control:
+       host and signer, shows the trusted, complete, non-truncated display
+       on its own surface (`N6`/`E10` change display for `accept`; full
+       canonical payload for `standing-enrollment` or `safeguard-policy-update`),
+       puts record-appropriate context in the prompt (host, release, and
+       `nonce` for `accept`; host, `grant_id`, grant `generation`, and
+       active-only `nonce` for `standing-enrollment`; host, `SafeguardPolicy`,
+       `nonce`, and R9-only `r9_disclosure_sha256` for `safeguard-policy-update`),
+       and signs exactly the frozen canonical bytes it displayed. The device
+       independently recomputes the binding for every pilot accept and
+       governance update. The helper and its launch path must stay outside
+       proposer and agent control:
        **required behavior, not yet shown.** Evidence pending (`N3`): (i)
        the helper's install path and its write permissions lie outside
        every agent-writable directory; (ii) a negative test shows the
@@ -1525,23 +1565,21 @@ CFEngine + `tendcf-validate` (D45, below).
      drift. That path has no TUF expiry
      check, so if TUF metadata expires during a long absence it still
      converges that generation (consistent with `§9.6`).
-     *Required behavior, pending:* periodic, unattended scheduling of
-     that call by the user LaunchAgent while the Mac is awake. No shipped
-     periodic caller provides it today (the Darwin VM harness invokes
-     `apply-user` explicitly, `deploy/darwin/state1-vm/state1_vm.py`);
-     the evidence is the installed job and its invocation record, pending
-     `U1`/`U2`. *Status update (2026-12-13, `master` `4c7def0`):* still true:
-     no installer, plist or `launchctl` call for a periodic user-scope
-     `apply-user` exists under `tools/`, `compiler/`, `deploy/` or `policy/`
-     (`deploy/darwin/tendcf-install.sh:10,48–49` writes only the VM-only root
-     LaunchDaemons `org.tendcf.execd` and `org.tendcf.audit-shipper`, labels
-     at `:91–94`, shipper bootstrap `:2665–2669`; `policy/tendcf_services.cf`
-     `tendcf_services_apply` `:1111`, plist rendering `:1968–1997`, renders
-     only declared `service` plists, which `E1` excludes from the `U2` pilot,
-     and `tendcf_ensure_user_launchagents` `:974` only creates the
-     `~/Library/LaunchAgents` directory; the Wave 4a canary,
-     `deploy/darwin/state1-vm/state1_vm.py --wave4a-capsule` `:7725`, invokes
-     `apply-user` explicitly, `:4114`, `:4122`). The installed-job evidence is therefore listed
+     *Required behavior, shipped in VM and pending on real host:* periodic,
+     unattended scheduling of that call by the user LaunchAgent while the
+     Mac is awake. *Status update (2026-12-18, `master` `10f5bf9`):* the
+     periodic user `LaunchAgent` wrapper (`deploy/darwin/user_launchagent.py`)
+     has shipped (PRs `#212`, `#229`, `#238`) and passed its live macOS Tart
+     VM scheduled canary (PR `#246`, run `20261218T222323Z-4451`, cited in
+     `master-implementation-plan-2026-12-10.md` `§3.1` LaunchAgent row);
+     real-host `U2a` installation/inspection and `U2b` scheduled invocation
+     records remain pending. *(Historical 2026-12-13 note at `4c7def0`:*
+     prior to `#212`, no installer, plist or `launchctl` call for a periodic
+     user-scope `apply-user` existed under `tools/`, `compiler/`, `deploy/`
+     or `policy/` — `deploy/darwin/tendcf-install.sh` wrote only the VM-only
+     root LaunchDaemons, `policy/tendcf_services.cf` rendered only declared
+     `service` plists excluded by `E1`, and the Wave 4a VM harness invoked
+     `apply-user` explicitly.) The installed-job evidence is therefore listed
      in `master-implementation-plan-2026-12-10.md` `§3.1` (row `LaunchAgent`)
      as a `U2a` pre-first-write item plus a `U2b` observed-invocation item,
      so unattended scheduling cannot be skipped when that checklist is ticked.
@@ -1561,9 +1599,11 @@ CFEngine + `tendcf-validate` (D45, below).
      the `preview` command (`preview_release`,
      `tools/tendcf_validate.py:11609`; CLI `:23491`) is on `master`, while
      `propose_release` (`:11543`) still persists a nonce. The preview
-     issues no nonce. Still required (not shown by `#183` or `#199`): no
-     background Touch ID prompt, no consent by SSH, timeout or reboot, and
-     no standing grants (`E4`).
+     issues no nonce and applies in both strict and delegated consent modes.
+     Still required (not shown by `#183` or `#199`): no background Touch ID
+     prompt, no consent by SSH, timeout or reboot, and (in strict
+     per-change mode) no standing grants (`E4`; delegated mode is governed
+     by item 9 below).
   7. **Headless or non-Touch-ID Macs (`mac`).** Out of scope for `U2`
      (dry-run and `doctor` only). Enforcement there needs a separate
      per-host `§12` ruling: a detached per-change accept signed on an
@@ -1592,6 +1632,70 @@ CFEngine + `tendcf-validate` (D45, below).
      positive pilot destination allowlist and the two-frontier review of
      this change; neither is waived (the allowlist is still `E1`/`E9`
      work, tracked in `master-implementation-plan-2026-12-10.md` `§3.1`).
+  9. **Delegated AI decisions & default-on safeguards (`Design A`,
+     operator rulings, 2026-12-18, `/steps`, `fiefd@18407db`
+     `docs/06-frontier-consults-and-open-questions.md` §6 row 19 / PR `#31`,
+     plus PR `#248` Seat-2 F3 Option (a) ruling).** The operator ruled that
+     the user decides everything, including delegating decisions to an AI,
+     with default-on plain-English safeguards for clearly destructive or
+     privileged changes that the user can turn off per category. Four
+     rulings govern:
+     - **Timing (build into the `U2` pilot now):** Delegated AI decisions
+       and default-on safeguards are folded into the `U2` pilot now,
+       relaxing the strict `E4` `disallow_standing_grants` ban for delegated
+       pilot devices (strict per-change mode with
+       `disallow_standing_grants: true` remains supported).
+     - **Design (`Design A`, no schema bump — `schema_version` stays `11`;
+       core validator merged in PR `#248`, `10f5bf9`):**
+       An owner explicitly enrolls (and can revoke) a distinct, revocable AI
+       `covered-signer` key via local Touch ID `tendcf-owner-sign` using
+       existing Schema `v11` `standing-enrollment` / `standing-application`
+       with per-change signer attribution (preserving proposer/release-key
+       separation; `tendcf-owner-sign` never signs as the AI key);
+       the device validator enforces a default-on plain-English
+       `SafeguardPolicy` over four categories
+       (`destructive_delete_or_overwrite`,
+       `privilege_or_persistence_surface`, `trust_or_policy_boundary`,
+       `mass_blast_radius`), halting triggered delegated applications as
+       `safeguard_halt_needs_owner` with zero durable state writes (or
+       `safeguard_halt_needs_owner_expiry_recorded` when a sibling expired
+       grant's `last_seen_utc` watermark must be durably recorded first,
+       leaving sequence, holds, and actuation state untouched) until the
+       owner approves directly; unsigned initial opt-outs at `init` are
+       refused (`signed_opt_out_required`); per-category opt-out is
+       owner-signed against a single-use `safeguard-nonce` with a
+       persistent `doctor` indicator (`schema/doctor-report.schema.json`).
+     - **True default-on runtime enforcement (operator ruling, 2026-12-18,
+       PR `#248` Seat-2 F3 Option (a)):** On any Schema `v11` device where
+       standing grants are allowed (`not disallow_standing_grants`), the
+       validator enforces `SafeguardPolicy()` defaults automatically at
+       runtime even when `safeguard_policy` is omitted from
+       `device-config.json` (leaving `device-config.json` untouched; normal
+       non-busy `doctor` always emits the `safeguard_policy` indicator,
+       while a `busy` `doctor` report emits explicit pinned config only,
+       `tools/tendcf_validate.py:20054–20070`). On the `U2` pilot
+       `LaunchAgent` (`deploy/darwin/user_launchagent.py`),
+       `device-config.json` must explicitly pin either
+       `disallow_standing_grants: true` (strict per-change) or
+       `safeguard_policy` (delegated mode); removing
+       `disallow_standing_grants` blocks readiness when `safeguard_policy`
+       is not also pinned (if a strict profile also pins a default
+       `safeguard_policy`, removing `disallow_standing_grants` selects
+       `delegated_safeguards` — the wrapper inspects current config
+       statelessly and does not remember a previously inspected mode or
+       prove standing-grant enrollment, though every `installed` and
+       verified `run-once` invocation record logs the observed
+       `consent_mode` and `safeguard_policy` summary).
+     - **Permanent owner-authenticated floor (kept):**
+       Governance (enrolling, widening, or revoking standing grants;
+       changing or disabling safeguards) and `R1`/`R7`
+       (`trust_or_policy_boundary`: `device-trust`, `policy-tree`, schema
+       bumps, validator state paths) stay permanently owner-authenticated
+       and can never be disabled or AI self-approved. Disabling
+       `destructive_delete_or_overwrite` or
+       `privilege_or_persistence_surface` requires explicit
+       `r9_disclosure_acknowledged: true` and matching `r9_disclosure_sha256`
+       acknowledging the R9 same-UID/root disclosure.
 
 **Android (adapter #2).** Same Site Model vocabulary. Runtime: Termux +
 tendcf-agent (Kotlin, D45) + Shizuku-class helper + CFEngine. Agent owns
@@ -1652,7 +1756,15 @@ rider, Linux). The pastebin canary stays the standing end-to-end proof:
 **NixOS / nix-darwin (passthrough).** The host's existing Nix
 configuration, unchanged; tendcf supplies distribution, consent and
 reporting around it ([`linux-targets.md`](linux-targets.md) §5, Step 8
-there). First host: vps-primary.
+there). First host: vps-primary. Under standing `D3`
+([`schema-v4-reconciliation-2026-10-31.md`](schema-v4-reconciliation-2026-10-31.md#1-rulings-djbclark-2026-10-31-r-s3-3-and-r-s3-4-2026-11-01)),
+every Nix host remains passthrough-only (apart from the conditional
+2026-12-06 Darwin exact-closure `D1` exception for exact-closure activation)
+until a dual-frontier-reviewed standing-`D3` amendment for `nix-darwin` mixed
+writers lands at Stage 10; per the 2026-12-19 macOS rulings
+([`nix-darwin-target-plan.md`](nix-darwin-target-plan.md#operator-rulings-2026-12-19)),
+hosts that manage user home state via `nix-darwin` + Home Manager (Mode 2)
+stay passthrough-only rather than co-written by `tendcf`.
 
 **`tendcf-validate`: the device-side component off Android (D45,
 operator ruling 2026-11-02; the name was chosen by the amending
@@ -1851,7 +1963,7 @@ standing end-to-end proof ("1. Keep it", B4 rider); ordering inference
 | 7 | **Peer actions and the archive.** The Mac starts ShizukuPlus over ADB when the phone cannot; JSONL capture on both devices (on Android the thin agent writes it as a support role: operator ruling, 2026-11-14, PR 62 review Q3, "1. Agent keeps log role", §8); the `log-archive` role on the VM, fleet-wide index (§8); the phone buffers while the VM sleeps. The `monitor` role is not here: state 2. | 1 |
 | 8 | **Safety score, explanation, highlighting; then the TUI** (§9.12). State 1 is declared only once these land; G4 stays whole in state 1, and there is no "state 1.5". | 1 |
 | 9 | Pull: every device self-updates from any peer; roles move by editing data; the `monitor` role (operator ruling, 2026-11-14, B4 rider, "1. State 2"). | 2 |
-| 10 | macOS as client: the other Macs; nix-darwin passthrough (§14.1 for a workstation). | 2 |
+| 10 | macOS as client: the other Macs; nix-darwin passthrough (§14.1 for a workstation), and optional Mode 1 single-writer ownership subject to a dual-frontier-reviewed standing `D3` amendment and Stage 10 design review ([`nix-darwin-target-plan.md`](nix-darwin-target-plan.md#operator-rulings-2026-12-19)). | 2 |
 | 11 | Extra-entry reporting per domain, so the `not-yet-migrated` count measures what is left. | 2 |
 | 12 | Migrate the old stack's services one domain at a time, then retire it (`~/ops`). | 2 |
 | 13 | Linux as server: the existing Debian host, canary to full. | 2 |
