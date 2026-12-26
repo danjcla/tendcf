@@ -1,5 +1,6 @@
 import Lean.Data.Json
 import Oracle
+import Oracle.StrictJson
 
 open Lean
 open Tendcf.Oracle
@@ -10,7 +11,7 @@ def die (msg : String) : IO UInt32 := do
 
 def readJson (path : System.FilePath) : IO Json := do
   let text ← IO.FS.readFile path
-  match Json.parse text with
+  match parseStrictJson text with
   | .ok json => pure json
   | .error err => throw <| IO.userError s!"{path}: invalid JSON: {err}"
 
@@ -19,74 +20,63 @@ def jsonString (json : Json) (ctx : String) : Except String String :=
   | .ok s => .ok s
   | .error _ => .error s!"{ctx}: expected string"
 
-def objectField (json : Json) (key : String) : Except String Json :=
-  json.getObjVal? key
+def optionalField (json : Json) (key : String) : Except String (Option Json) := do
+  pure ((← json.getObj?).get? key)
+
+def expectObject (json : Json) (ctx : String) : Except String Json :=
+  match json with
+  | .obj _ => .ok json
+  | _ => .error s!"{ctx}: expected object"
+
+def optionalObjectField (json : Json) (key : String) : Except String (Option Json) := do
+  (← optionalField json key).mapM fun value => expectObject value key
+
+def checkVersion (json : Json) (key : String) (expected : Nat) : Except String Unit := do
+  let version ← json.getObjValAs? Nat key
+  if version != expected then
+    throw s!"{key} is {version}, expected {expected}"
 
 def writerKeys (doc : Json) : Except String (List String) := do
-  let writers ←
-    match objectField doc "writers" with
-    | .ok value => value.getArr?
-    | .error err => .error err
-  let mut keys : List String := []
-  for writer in writers do
-    let hasPrefix := (writer.getObjVal? "prefix").isOk
-    let hasLabel := (writer.getObjVal? "label").isOk
-    if hasPrefix == hasLabel then
-      throw "writer entry must have exactly one of prefix or label"
-    let keyJson ← if hasPrefix then writer.getObjVal? "prefix" else writer.getObjVal? "label"
+  checkVersion doc "contract_version" 2
+  let writers ← (← doc.getObjVal? "writers").getArr?
+  writers.toList.mapM fun writer => do
+    let _ ← expectObject writer "writer entry"
+    let _ ← jsonString (← writer.getObjVal? "writer") "writer entry.writer"
+    let keyJson ←
+      match (← optionalField writer "prefix"), (← optionalField writer "label") with
+      | some prefixKey, none => pure prefixKey
+      | none, some label => pure label
+      | _, _ => throw "writer entry must have exactly one of prefix or label"
     let key ← jsonString keyJson "writer key"
     if key.isEmpty then
       throw "writer key is empty"
-    keys := keys.concat key
-  pure keys
+    pure key
 
 def goalWriterKeys (goal : Json) : Except String (List String) := do
-  let version ← goal.getObjValAs? Nat "schema_version"
-  if version != 11 then
-    throw s!"schema_version is {version}, expected 11"
-  let domains ← goal.getObjVal? "domains"
-  match domains.getObjVal? "supervision" with
-  | .error _ => pure []
-  | .ok supervision =>
-    match supervision.getObjVal? "entries" with
-    | .error _ => pure []
-    | .ok entries =>
-      match entries.getObjVal? "unit-writer" with
-      | .error _ => pure []
-      | .ok writers =>
-        match writers.getObj? with
-        | .error err => .error err
-        | .ok obj => pure (obj.toList.map (fun (k, _) => k))
-
-def goalServices (goal : Json) : Except String (List String) := do
-  let domains ← goal.getObjVal? "domains"
-  match domains.getObjVal? "supervision" with
-  | .error _ => pure []
-  | .ok supervision =>
-    match supervision.getObjVal? "entries" with
-    | .error _ => pure []
-    | .ok entries =>
-      match entries.getObjVal? "service" with
-      | .error _ => pure []
-      | .ok services =>
-        match services.getObj? with
-        | .error err => .error err
-        | .ok obj => pure (obj.toList.map (fun (k, _) => k))
+  checkVersion goal "schema_version" 11
+  let domains ← expectObject (← goal.getObjVal? "domains") "domains"
+  let some supervision ← optionalObjectField domains "supervision" | return []
+  let some entries ← optionalObjectField supervision "entries" | return []
+  let some writers ← optionalObjectField entries "unit-writer" | return []
+  (← writers.getObj?).toList.mapM fun (key, writer) => do
+    let ctx := s!"unit-writer.{key}"
+    let _ ← expectObject writer ctx
+    let _ ← jsonString (← writer.getObjVal? "state") s!"{ctx}.state"
+    let _ ← jsonString (← writer.getObjVal? "writer") s!"{ctx}.writer"
+    pure key
 
 def stringList (json : Json) : Except String (List String) := do
   let arr ← json.getArr?
   arr.toList.mapM fun item => jsonString item "list item"
 
+def optionalStringList (json : Json) (key : String) : Except String (List String) := do
+  let values ← (← optionalField json key).mapM stringList
+  pure (values.getD [])
+
 def parseRole (name : String) (json : Json) : Except String Role := do
   let main ← jsonString (← json.getObjVal? "main") "role.main"
-  let backups ←
-    match json.getObjVal? "backups" with
-    | .ok value => stringList value
-    | .error _ => pure []
-  let peers ←
-    match json.getObjVal? "peers" with
-    | .ok value => stringList value
-    | .error _ => pure []
+  let backups ← optionalStringList json "backups"
+  let peers ← optionalStringList json "peers"
   pure { name, main, backups, peers }
 
 def parseRoles (json : Json) : Except String (List Role) := do
@@ -97,23 +87,16 @@ def parseService (json : Json) : Except String ServiceDecl := do
   let name ← jsonString (← json.getObjVal? "name") "service.name"
   let launchd ← json.getObjVal? "launchd"
   let label ← jsonString (← launchd.getObjVal? "label") "service.launchd.label"
-  let hosts ←
-    match json.getObjVal? "hosts" with
-    | .ok value => stringList value
-    | .error _ => pure []
-  let role ←
-    match json.getObjVal? "role" with
-    | .ok value => pure (some (← jsonString value "service.role"))
-    | .error _ => pure none
+  let hosts ← optionalStringList json "hosts"
+  let role ← (← optionalField json "role").mapM fun value => jsonString value "service.role"
   let managedBy ← jsonString (← json.getObjVal? "managed_by") "service.managed_by"
   let platform ← jsonString (← json.getObjVal? "platform") "service.platform"
   pure { name, label, hosts, role, managedBy, platform }
 
 def diagnosticMentions (diagnostics : List String) (host service role : String) : Bool :=
-  diagnostics.any fun line =>
-    line.contains s!"service '{service}'" &&
-    line.contains s!"host '{host}'" &&
-    line.contains s!"backup/peer of role '{role}'"
+  let message := s!"service '{service}': host '{host}' is a backup/peer of role '{role}'; " ++
+    "not rendered (only `main` receives a role-bound service in this version)"
+  diagnostics.any fun line => line == message || line.endsWith (": " ++ message)
 
 def checkWriters (path : System.FilePath) (expectOverlap : Bool) : IO Bool := do
   let doc ← readJson path
@@ -122,7 +105,7 @@ def checkWriters (path : System.FilePath) (expectOverlap : Bool) : IO Bool := do
     IO.eprintln s!"{path}: {err}"
     pure false
   | .ok keys =>
-    let overlapped := anyOverlap keys
+    let overlapped := !checkWritersOverlapFree keys
     if overlapped == expectOverlap then
       IO.println s!"writers {path}: overlap={overlapped}"
       pure true
@@ -137,7 +120,7 @@ def checkGoal (path : System.FilePath) (expectOverlap : Bool) : IO Bool := do
     IO.eprintln s!"{path}: {err}"
     pure false
   | .ok keys =>
-    let overlapped := anyOverlap keys
+    let overlapped := !checkWritersOverlapFree keys
     if overlapped == expectOverlap then
       IO.println s!"goal {path}: schema v11 writer overlap={overlapped}"
       pure true
@@ -148,6 +131,7 @@ def checkGoal (path : System.FilePath) (expectOverlap : Bool) : IO Bool := do
 def checkPeer (path : System.FilePath) : IO Bool := do
   let doc ← readJson path
   let parsed : Except String (String × String × List String × List Role × List ServiceDecl × List String) := do
+    checkVersion doc "goal_schema_version" 11
     let host ← jsonString (← doc.getObjVal? "host") "host"
     let platform ← jsonString (← doc.getObjVal? "platform") "platform"
     let diagnostics ← stringList (← doc.getObjVal? "diagnostics")
@@ -161,22 +145,20 @@ def checkPeer (path : System.FilePath) : IO Bool := do
     IO.eprintln s!"{path}: {err}"
     pure false
   | .ok (host, platform, diagnostics, roles, services, renderedLabels) =>
-    let mut ok := true
+    -- Laws 1 and 2 compare the entire projection, including its multiplicities.
+    let mut ok := checkPeerProjection host platform roles services renderedLabels
+    if !ok then
+      let selected := services.filter fun svc => rendered host platform svc roles
+      IO.eprintln s!"{path}: rendered label projection mismatch: expected distinct {repr (selected.map ServiceDecl.label)}, got {repr renderedLabels}"
+    -- Law 3 checks the diagnostic independently, even when hosts selected the service.
     for svc in services do
-      let want := rendered host platform svc roles
-      let got := renderedLabels.contains svc.label
-      if want != got then
-        IO.eprintln s!"{path}: service {svc.name} rendered={got}, law expects {want}"
-        ok := false
       if peerDiagnostic host svc roles then
-        match svc.role with
-        | none => pure ()
-        | some role =>
+        if let some role := svc.role then
           if !diagnosticMentions diagnostics host svc.name role then
             IO.eprintln s!"{path}: missing backup/peer diagnostic for {svc.name} on {host}"
             ok := false
-          -- A diagnostic does not refuse compilation. Reaching this artifact
-          -- means compilation continued. The render decision is checked above.
+    -- Pick E is staged. A refusal test needs the original input and compiler
+    -- outcome. This command checks an observation of successful compilation.
     if ok then
       IO.println s!"peer {path}: host {host} matches select_services output law"
     pure ok
