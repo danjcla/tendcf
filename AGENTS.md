@@ -247,15 +247,26 @@ path cannot preserve these checks, hold the review and report the missing check.
    effort requires the operator approvals prescribed by ADE. No Fable
    `xhigh`/`max` without djbclark's approval. At most one Astra slice at a time.
 
-   Native `route_agent.py plan` checks fit against the remaining reading
-   but does not subtract sibling in-flight reservations. Re-planning alone
-   does not restore that protection. Until native reservation admission is
-   verified, serialize launches only when one coordinator can establish
-   exclusive control of the pool, account for every existing consumer, and
-   retain the reservation through completion and refreshed usage
-   reconciliation. If that cannot be proven, hold the review; do not launch
-   unguarded or revive retired tools. Missing admission parity remains a
-   blocker to operational migration completion.
+   For frontier plans, native `route_agent.py plan` and `adjust` now subtract
+   other holders' in-flight `held` reservations plus same-holder rows carrying
+   `launch_claim`, `consumers`, or `override_pending` (skipping only plain
+   same-holder holds in planning, while `reserve` counts all active holds),
+   unreconciled `settling` rows, and unreserved live Paseo frontier consumers
+   from pool headroom via the machine-wide reservation ledger (`djbclark-ade`
+   `skills/model-routing/SKILL.md` D5, Issue #1348). An unreadable ledger or
+   Paseo census fails closed for frontier globally, while an unreconciled
+   `settling` row timed out past 30 minutes without a post-release reading
+   blocks its pool and shared-pool peers. Before every frontier launch,
+   re-plan with Rule 3's author-family exclusions (`route_agent.py plan
+   --kinds frontier --holder "$PASEO_AGENT_ID" --repo tendcf ...`), reserve
+   atomically (`route_agent.py reserve`), pass `--reservation ID` to
+   `ade-worker-run` before `--`, and `release` promptly on completion. Because
+   `frontier_order` (D5a) orders eligible pools without restricting results to
+   the listed reviewers, if a launch is refused or returns an unlisted
+   service, hold that launch, report why, and re-plan with Rule 3 exclusions
+   to try the next eligible reviewer; hold the review whenever no eligible
+   route remains or required admission checks are unavailable, and never
+   launch unguarded or revive retired tools.
 5. **Gemini 4 Carbon (adopted 2026-11-30):** adopted into `djbclark-ade`
    routing alongside Gemini 4 Neon (`antigravity-neon` and
    `antigravity-carbon`, sharing the Google AI Ultra 20x `google:gemini`
