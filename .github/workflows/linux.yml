@@ -31,12 +31,14 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       # The install tree is built at its final, root-owned prefix: the
       # binaries' runtime library path is then a directory only root can
       # write, which deploy/linux/tendcf-install.sh requires on a host.
       - name: Build prefix
         run: sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/tendcf
-      - uses: ./.github/actions/build-fork
+      - uses: ./.github/actions/build-fork # zizmor: ignore[self-repository]
         with:
           prefix: /opt/tendcf
       - name: Generic-bundle tests (systemd lifecycle in enforce mode)
@@ -128,6 +130,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Fetch core and libntech at the overlay bases
         shell: bash
         run: |
@@ -243,7 +247,9 @@ jobs:
           apt-get update -q
           apt-get install -y -q --no-install-recommends git ca-certificates python3 sudo fakeroot procps
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: ./.github/actions/build-fork
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/build-fork # zizmor: ignore[self-repository]
         with:
           prefix: /opt/tendcf
       # The container runs as root and is not booted by systemd, so it can be

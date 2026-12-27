@@ -22,6 +22,7 @@ jobs:
 
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     # `check` is the only status the `master` ruleset requires, so it must
     # depend on `correctness-lint` and fail when that job did not succeed:
     # `always()` keeps `check` from being skipped (which reads as passing for
@@ -41,6 +42,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
 
@@ -86,6 +88,11 @@ jobs:
           tools/workflow_permissions_lint.py
           python3 -I -S tools/device_boundary_lint.py
           uv run --with pyyaml python -m unittest discover -s tests/ci -v
+
+      - name: Workflow & Python bug-class lint (zizmor + ruff)
+        run: |
+          uvx zizmor==1.33.1 --offline .
+          uvx ruff check --select E9,F,B,E722,PLW1510 --exclude '**/tests/**' --exclude '**/test_*.py' --exclude '**/*_test.py' compiler/tendcf tools plugins deploy
 
       # REUSE 3.3 licensing (frdminc/fiefd#2): every tracked file needs SPDX
       # copyright and license info. reuse and its dependencies are installed
@@ -170,12 +177,15 @@ jobs:
   # in-tree, so this job sets no TENDCF_DIR.
   compiler:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     if: github.event_name != 'schedule'
     defaults:
       run:
         working-directory: compiler
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
 
@@ -210,9 +220,12 @@ jobs:
   # docs/architecture/upstream-overlay.md §5–§6.
   overlay-drift:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
       - name: Fetch upstreams (history back to the pinned bases)
         run: |

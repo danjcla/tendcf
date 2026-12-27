@@ -453,7 +453,7 @@ def parse_user_home_flag(spec: str) -> tuple[str, HostUser]:
     if len(parts) != 3:
         raise UserScopeError(
             f"invalid --user-home {spec!r}: expected `[slot=]owner:group:/abs/home` "
-            "(e.g. `primary=djbclark:staff:/Users/djbclark` or `djbclark:staff:/Users/djbclark`)"
+            "(e.g. `primary=alice:staff:/Users/alice` or `alice:staff:/Users/alice`)"
         )
     owner, group, home = parts
     eff_slot = slot if slot else owner
