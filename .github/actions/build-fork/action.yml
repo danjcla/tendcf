@@ -51,27 +51,33 @@ runs:
 
     - name: Configure and build
       shell: bash
+      env:
+        FORK_PREFIX: ${{ inputs.prefix }}
       run: |
         set -euo pipefail
         cd /tmp/core
         # configure auto-detects systemctl and then `make install` writes unit
         # files to /usr/lib/systemd/system, root-owned on the VMs; this build
         # is a tool tree under prefix, not a host install.
-        ./autogen.sh --enable-debug --prefix="${{ inputs.prefix }}" --with-systemd-service=no
+        ./autogen.sh --enable-debug --prefix="$FORK_PREFIX" --with-systemd-service=no
         make -j"$(nproc)" CFLAGS="-Wall"
         make install
 
     - name: Record the revision
       shell: bash
+      env:
+        FORK_PREFIX: ${{ inputs.prefix }}
+        PIN_CORE: ${{ steps.pin.outputs.core }}
+        PIN_LIBNTECH: ${{ steps.pin.outputs.libntech }}
       run: |
         {
           echo "### CFEngine fork build"
           echo
-          echo "- core: \`${{ steps.pin.outputs.core }}\` (${{ runner.os }} ${{ runner.arch }})"
-          echo "- libntech: \`${{ steps.pin.outputs.libntech }}\`"
-          echo "- $("${{ inputs.prefix }}/bin/cf-agent" --version | head -1)"
+          echo "- core: \`$PIN_CORE\` (${{ runner.os }} ${{ runner.arch }})"
+          echo "- libntech: \`$PIN_LIBNTECH\`"
+          echo "- $("$FORK_PREFIX/bin/cf-agent" --version | head -1)"
         } >> "$GITHUB_STEP_SUMMARY"
-        "${{ inputs.prefix }}/bin/cf-agent" --version
+        "$FORK_PREFIX/bin/cf-agent" --version
 
     - name: Fork unit tests
       shell: bash
