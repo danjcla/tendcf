@@ -92,7 +92,7 @@ jobs:
       - name: Workflow & Python bug-class lint (zizmor + ruff)
         run: |
           uvx zizmor==1.33.1 --offline .
-          uvx ruff check --select E9,F,B,E722,PLW1510 --exclude '*test*' compiler/tendcf tools plugins deploy
+          uvx ruff check --select E9,F,B,E722,PLW1510 --exclude '**/tests/**' --exclude '**/test_*.py' --exclude '**/*_test.py' compiler/tendcf tools plugins deploy
 
       # REUSE 3.3 licensing (frdminc/fiefd#2): every tracked file needs SPDX
       # copyright and license info. reuse and its dependencies are installed
